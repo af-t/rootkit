@@ -4,27 +4,27 @@
 #define _DEFAULT_SOURCE
 #define FUSE_USE_VERSION 35
 
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <fuse3/fuse.h>
 #include <fuse3/fuse_lowlevel.h>
 #include <getopt.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <sys/types.h>
-#include <sys/stat.h>
-#include <sys/statvfs.h>
-#include <dirent.h>
 #include <libgen.h>
 #include <limits.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <signal.h>
-#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/types.h>
+#include <unistd.h>
 
 struct fcache_mount_opts {
     int allow_other;
@@ -50,9 +50,9 @@ struct fcache_file_handle {
     int remote_fd;
     int open_flags;
     off_t file_size;
-    struct fcache_config *cfg;
-    char *remote_path;
-    char *cache_path;
+    struct fcache_config* cfg;
+    char* remote_path;
+    char* cache_path;
     char tmp_path[PATH_MAX];
     pthread_mutex_t lock;
     pthread_cond_t cond;
@@ -67,38 +67,48 @@ struct fcache_file_handle {
 // Serializes eviction vs tmp creation so two fillers can't both see space, then both hit ENOSPC.
 static pthread_mutex_t g_evict_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-static void usage(const char *prog) {
+static void usage(const char* prog) {
     fprintf(stderr,
-        "usage: %s <cache_dir> <remote_dir> <mountpoint> [options]\n"
-        "\n"
-        "Options:\n"
-        "  -f              run in foreground (repeat Ctrl+C to force quit if stuck)\n"
-        "  -d              enable debug output (same as -odebug)\n"
-        "  -o opt[,opt...] mount options (comma-separated):\n"
-        "                  allow_other         allow access to other users\n"
-        "                  default_permissions enable permission checking by kernel\n"
-        "                  uid=N               set mount point owner uid\n"
-        "                  gid=N               set mount point owner gid\n"
-        "                  umask=NNN           file creation mask, overrides caller umask\n"
-        "                  cache_size=SIZE     cap cache usage (e.g. 256M, 1G).\n"
-        "                                    default 0 = bounded only by\n"
-        "                                    filesystem free space\n"
-        "  -h              show this help\n",
-        prog);
+            "usage: %s <cache_dir> <remote_dir> <mountpoint> [options]\n"
+            "\n"
+            "Options:\n"
+            "  -f              run in foreground (repeat Ctrl+C to force quit if stuck)\n"
+            "  -d              enable debug output (same as -odebug)\n"
+            "  -o opt[,opt...] mount options (comma-separated):\n"
+            "                  allow_other         allow access to other users\n"
+            "                  default_permissions enable permission checking by kernel\n"
+            "                  uid=N               set mount point owner uid\n"
+            "                  gid=N               set mount point owner gid\n"
+            "                  umask=NNN           file creation mask, overrides caller umask\n"
+            "                  cache_size=SIZE     cap cache usage (e.g. 256M, 1G).\n"
+            "                                      default 0 = bounded only by\n"
+            "                                      filesystem free space\n"
+            "  -h              show this help\n",
+            prog);
 }
 
-[[nodiscard]] static int parse_size(const char *s, uint64_t *out) {
+[[nodiscard]] static int parse_size(const char* s, uint64_t* out) {
     if (!s || !*s) return -EINVAL;
-    char *end = NULL;
+    char* end = NULL;
     unsigned long long v = strtoull(s, &end, 10);
     if (end == s) return -EINVAL;
     uint64_t mul = 1;
     if (*end) {
         switch (tolower((unsigned char)*end)) {
-        case 'k': mul = (uint64_t)1024; end++; break;
-        case 'm': mul = (uint64_t)1024 * 1024; end++; break;
-        case 'g': mul = (uint64_t)1024 * 1024 * 1024; end++; break;
-        default: return -EINVAL;
+            case 'k':
+                mul = (uint64_t)1024;
+                end++;
+                break;
+            case 'm':
+                mul = (uint64_t)1024 * 1024;
+                end++;
+                break;
+            case 'g':
+                mul = (uint64_t)1024 * 1024 * 1024;
+                end++;
+                break;
+            default:
+                return -EINVAL;
         }
         if (tolower((unsigned char)*end) == 'i') {
             end++;
@@ -113,12 +123,12 @@ static void usage(const char *prog) {
     return 0;
 }
 
-static int parse_mount_opts(const char *optstr, struct fcache_mount_opts *opts,
-                            uint64_t *max_cache_bytes) {
-    char *copy = strdup(optstr);
+static int parse_mount_opts(const char* optstr, struct fcache_mount_opts* opts,
+                            uint64_t* max_cache_bytes) {
+    char* copy = strdup(optstr);
     if (!copy) return -ENOMEM;
 
-    char *token = strtok(copy, ",");
+    char* token = strtok(copy, ",");
     while (token) {
         if (strcmp(token, "allow_other") == 0) {
             opts->allow_other = 1;
@@ -151,11 +161,11 @@ static int parse_mount_opts(const char *optstr, struct fcache_mount_opts *opts,
     return 0;
 }
 
-[[nodiscard]] static struct fcache_config *get_config(void) {
-    return (struct fcache_config *) fuse_get_context()->private_data;
+[[nodiscard]] static struct fcache_config* get_config(void) {
+    return (struct fcache_config*)fuse_get_context()->private_data;
 }
 
-[[nodiscard]] static int build_path(char *dest, size_t size, const char *base, const char *path) {
+[[nodiscard]] static int build_path(char* dest, size_t size, const char* base, const char* path) {
     if (strstr(path, "..")) {
         return -EPERM;
     }
@@ -163,15 +173,14 @@ static int parse_mount_opts(const char *optstr, struct fcache_mount_opts *opts,
     return 0;
 }
 
-[[nodiscard]] static int mkdir_p(const char *path, mode_t mode) {
+[[nodiscard]] static int mkdir_p(const char* path, mode_t mode) {
     char tmp[PATH_MAX];
-    char *p = NULL;
+    char* p = NULL;
     size_t len;
 
     snprintf(tmp, sizeof(tmp), "%s", path);
     len = strlen(tmp);
-    if (tmp[len - 1] == '/')
-        tmp[len - 1] = 0;
+    if (tmp[len - 1] == '/') tmp[len - 1] = 0;
 
     for (p = tmp + 1; *p; p++) {
         if (*p == '/') {
@@ -188,14 +197,14 @@ static int parse_mount_opts(const char *optstr, struct fcache_mount_opts *opts,
     return 0;
 }
 
-static void create_parent_dirs(const char *file_path) {
+static void create_parent_dirs(const char* file_path) {
     char tmp[PATH_MAX];
     snprintf(tmp, sizeof(tmp), "%s", file_path);
-    char *dir = dirname(tmp);
+    char* dir = dirname(tmp);
     (void)mkdir_p(dir, 0755);
 }
 
-[[nodiscard]] static mode_t effective_umask(struct fcache_config *cfg) {
+[[nodiscard]] static mode_t effective_umask(struct fcache_config* cfg) {
     if (cfg->mount_opts.umask_set) {
         return cfg->mount_opts.umask;
     }
@@ -205,16 +214,16 @@ static void create_parent_dirs(const char *file_path) {
 // LRU over atime (not TTL): hits refresh atime, a full cache evicts least-recently-used first.
 
 // Refresh atime only (mtime must keep mirroring remote); best effort.
-static void touch_for_lru(const char *cpath) {
+static void touch_for_lru(const char* cpath) {
     struct timespec tv[2];
-    tv[0].tv_sec = 0; tv[0].tv_nsec = UTIME_NOW;
-    tv[1].tv_sec = 0; tv[1].tv_nsec = UTIME_OMIT;
+    tv[0].tv_sec = 0;
+    tv[0].tv_nsec = UTIME_NOW;
+    tv[1].tv_sec = 0;
+    tv[1].tv_nsec = UTIME_OMIT;
     (void)utimensat(AT_FDCWD, cpath, tv, AT_SYMLINK_NOFOLLOW);
 }
 
-[[nodiscard]] static int is_tmp_name(const char *name) {
-    return strstr(name, ".tmp.") != NULL;
-}
+[[nodiscard]] static int is_tmp_name(const char* name) { return strstr(name, ".tmp.") != NULL; }
 
 struct cache_entry {
     char path[PATH_MAX];
@@ -222,11 +231,11 @@ struct cache_entry {
     time_t atime;
 };
 
-static void scan_dir(const char *dir, const char *except,
-                     struct cache_entry **list, size_t *n, size_t *cap) {
-    DIR *dp = opendir(dir);
+static void scan_dir(const char* dir, const char* except, struct cache_entry** list, size_t* n,
+                     size_t* cap) {
+    DIR* dp = opendir(dir);
     if (!dp) return;
-    struct dirent *de;
+    struct dirent* de;
     while ((de = readdir(dp)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
         if (is_tmp_name(de->d_name)) continue;
@@ -241,7 +250,7 @@ static void scan_dir(const char *dir, const char *except,
         } else if (S_ISREG(st.st_mode)) {
             if (*n >= *cap) {
                 size_t ncap = *cap ? *cap * 2 : 64;
-                struct cache_entry *nl = realloc(*list, ncap * sizeof(**list));
+                struct cache_entry* nl = realloc(*list, ncap * sizeof(**list));
                 if (!nl) break;
                 *list = nl;
                 *cap = ncap;
@@ -256,27 +265,28 @@ static void scan_dir(const char *dir, const char *except,
     closedir(dp);
 }
 
-static int cmp_atime(const void *a, const void *b) {
+static int cmp_atime(const void* a, const void* b) {
     const struct cache_entry *ea = a, *eb = b;
     if (ea->atime < eb->atime) return -1;
     if (ea->atime > eb->atime) return 1;
     return 0;
 }
 
-[[nodiscard]] static uint64_t cache_fs_total(struct fcache_config *cfg) {
+[[nodiscard]] static uint64_t cache_fs_total(struct fcache_config* cfg) {
     struct statvfs sv;
     if (statvfs(cfg->cache_dir, &sv) != 0) return UINT64_MAX;
     return (uint64_t)sv.f_blocks * (uint64_t)sv.f_frsize;
 }
 
-[[nodiscard]] static uint64_t cache_capacity(struct fcache_config *cfg) {
+[[nodiscard]] static uint64_t cache_capacity(struct fcache_config* cfg) {
     if (cfg->max_cache_bytes > 0) return cfg->max_cache_bytes;
     return cache_fs_total(cfg);
 }
 
-// Free `need` bytes via eviction (`except` spared, no fh lock held); -ENOSPC means bypass, not fail I/O.
-[[nodiscard]] static int ensure_cache_space(struct fcache_config *cfg,
-                                            uint64_t need, const char *except) {
+// Free `need` bytes via eviction (`except` spared, no fh lock held); -ENOSPC means bypass, not fail
+// I/O.
+[[nodiscard]] static int ensure_cache_space(struct fcache_config* cfg, uint64_t need,
+                                            const char* except) {
     pthread_mutex_lock(&g_evict_mutex);
 
     uint64_t cap = cache_capacity(cfg);
@@ -292,7 +302,7 @@ static int cmp_atime(const void *a, const void *b) {
     }
 
     uint64_t use = 0;
-    struct cache_entry *list = NULL;
+    struct cache_entry* list = NULL;
     size_t n = 0, listcap = 0;
     if (cfg->max_cache_bytes > 0 || fs_free < need) {
         scan_dir(cfg->cache_dir, except, &list, &n, &listcap);
@@ -313,7 +323,8 @@ static int cmp_atime(const void *a, const void *b) {
     if (!enough && n > 0) {
         qsort(list, n, sizeof(*list), cmp_atime);
         size_t cdlen = strlen(cfg->cache_dir);
-        // Pass 0 drops unreachable files (remote gone), pass 1 LRU over mirrored; blanked entries skipped.
+        // Pass 0 drops unreachable files (remote gone), pass 1 LRU over mirrored; blanked entries
+        // skipped.
         for (int pass = 0; pass < 2 && !enough; pass++) {
             for (size_t i = 0; i < n && !enough; i++) {
                 if (list[i].path[0] == '\0') continue;
@@ -321,20 +332,19 @@ static int cmp_atime(const void *a, const void *b) {
                     continue;
                 }
                 char rmt[PATH_MAX];
-                int m = snprintf(rmt, sizeof(rmt), "%s%s",
-                                 cfg->remote_dir, list[i].path + cdlen);
-                int reachable = (m >= 0 && (size_t)m < sizeof(rmt) &&
-                                 access(rmt, F_OK) == 0);
+                int m = snprintf(rmt, sizeof(rmt), "%s%s", cfg->remote_dir, list[i].path + cdlen);
+                int reachable = (m >= 0 && (size_t)m < sizeof(rmt) && access(rmt, F_OK) == 0);
                 if ((pass == 0) == reachable) continue;
                 if (unlink(list[i].path) == 0) {
-                    if (use >= list[i].size) use -= list[i].size;
-                    else use = 0;
+                    if (use >= list[i].size)
+                        use -= list[i].size;
+                    else
+                        use = 0;
                     if (fs_free != UINT64_MAX) fs_free += list[i].size;
                     list[i].path[0] = '\0';
                 }
                 enough = (fs_free >= need) &&
-                         (cfg->max_cache_bytes == 0 ||
-                          use + excl + need <= cfg->max_cache_bytes);
+                         (cfg->max_cache_bytes == 0 || use + excl + need <= cfg->max_cache_bytes);
             }
         }
     }
@@ -344,8 +354,8 @@ static int cmp_atime(const void *a, const void *b) {
     return enough ? 0 : -ENOSPC;
 }
 
-[[nodiscard]] static void *cache_worker(void *arg) {
-    struct fcache_file_handle *fh = (struct fcache_file_handle *)arg;
+[[nodiscard]] static void* cache_worker(void* arg) {
+    struct fcache_file_handle* fh = (struct fcache_file_handle*)arg;
     char buf[128 * 1024];
     ssize_t bytes_read;
     off_t offset = 0;
@@ -358,10 +368,10 @@ static int cmp_atime(const void *a, const void *b) {
         if (cfd >= 0) {
             ssize_t w = pwrite(cfd, buf, (size_t)bytes_read, offset);
             if (w < 0 && errno == ENOSPC) {
-                // Filled mid-copy by a racer: evict, retry once, else stay uncached (reads already came from remote).
-                uint64_t remain = (fh->file_size > offset)
-                    ? (uint64_t)(fh->file_size - offset)
-                    : (uint64_t)bytes_read;
+                // Filled mid-copy by a racer: evict, retry once, else stay uncached (reads already
+                // came from remote).
+                uint64_t remain = (fh->file_size > offset) ? (uint64_t)(fh->file_size - offset)
+                                                           : (uint64_t)bytes_read;
                 if (ensure_cache_space(fh->cfg, remain, NULL) == 0) {
                     w = pwrite(cfd, buf, (size_t)bytes_read, offset);
                 }
@@ -391,8 +401,8 @@ static int cmp_atime(const void *a, const void *b) {
     char tmp[PATH_MAX], dst[PATH_MAX];
     memcpy(tmp, fh->tmp_path, sizeof(tmp));
     memcpy(dst, fh->cache_path, sizeof(dst));
-    char *rpath = fh->remote_path;
-    char *cpath = fh->cache_path;
+    char* rpath = fh->remote_path;
+    char* cpath = fh->cache_path;
     fh->remote_path = NULL;
     fh->cache_path = NULL;
     pthread_mutex_unlock(&fh->lock);
@@ -418,13 +428,13 @@ static int cmp_atime(const void *a, const void *b) {
     return NULL;
 }
 
-static void sweep_stale_tmps(const char *cache_path) {
-    const char *base = strrchr(cache_path, '/');
+static void sweep_stale_tmps(const char* cache_path) {
+    const char* base = strrchr(cache_path, '/');
     base = base ? base + 1 : cache_path;
 
     char dir[PATH_MAX], prefix[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s", cache_path);
-    char *slash = strrchr(dir, '/');
+    char* slash = strrchr(dir, '/');
     if (slash) {
         *slash = 0;
     } else {
@@ -436,11 +446,11 @@ static void sweep_stale_tmps(const char *cache_path) {
     }
     size_t plen = (size_t)n;
 
-    DIR *dp = opendir(dir);
+    DIR* dp = opendir(dir);
     if (!dp) {
         return;
     }
-    struct dirent *de;
+    struct dirent* de;
     while ((de = readdir(dp)) != NULL) {
         if (strncmp(de->d_name, prefix, plen) != 0) {
             continue;
@@ -455,10 +465,10 @@ static void sweep_stale_tmps(const char *cache_path) {
     closedir(dp);
 }
 
-[[nodiscard]] static int start_background_cache(struct fcache_config *cfg,
-        struct fcache_file_handle *fh, mode_t src_mode) {
-    int n = snprintf(fh->tmp_path, sizeof(fh->tmp_path), "%s.tmp.%d.%p",
-                     fh->cache_path, getpid(), (void *)fh);
+[[nodiscard]] static int start_background_cache(struct fcache_config* cfg,
+                                                struct fcache_file_handle* fh, mode_t src_mode) {
+    int n = snprintf(fh->tmp_path, sizeof(fh->tmp_path), "%s.tmp.%d.%p", fh->cache_path, getpid(),
+                     (void*)fh);
     if (n < 0 || (size_t)n >= sizeof(fh->tmp_path)) {
         return -ENAMETOOLONG;
     }
@@ -509,9 +519,11 @@ static void sweep_stale_tmps(const char *cache_path) {
     return 0;
 }
 
-[[nodiscard]] static struct fcache_file_handle *new_direct_handle(int fd, int flags,
-        const char *rpath, const char *cpath, int is_cache_backed) {
-    struct fcache_file_handle *fh = calloc(1, sizeof(*fh));
+[[nodiscard]] static struct fcache_file_handle* new_direct_handle(int fd, int flags,
+                                                                  const char* rpath,
+                                                                  const char* cpath,
+                                                                  int is_cache_backed) {
+    struct fcache_file_handle* fh = calloc(1, sizeof(*fh));
     if (!fh) return NULL;
     fh->cache_fd = fd;
     fh->remote_fd = -1;
@@ -531,7 +543,7 @@ static void sweep_stale_tmps(const char *cache_path) {
     return fh;
 }
 
-static void free_handle(struct fcache_file_handle *fh) {
+static void free_handle(struct fcache_file_handle* fh) {
     if (!fh) return;
     free(fh->remote_path);
     free(fh->cache_path);
@@ -540,7 +552,7 @@ static void free_handle(struct fcache_file_handle *fh) {
 }
 
 // Drop a too-small cache copy and continue on remote; caller holds fh->lock.
-[[nodiscard]] static int convert_direct_to_remote(struct fcache_file_handle *fh) {
+[[nodiscard]] static int convert_direct_to_remote(struct fcache_file_handle* fh) {
     int flags = fh->open_flags & ~(O_CREAT | O_TRUNC | O_EXCL);
     int rfd = open(fh->remote_path, flags | O_CREAT, 0644);
     if (rfd < 0) return -errno;
@@ -551,9 +563,9 @@ static void free_handle(struct fcache_file_handle *fh) {
     return 0;
 }
 
-[[nodiscard]] static int fcache_statfs(const char *path, struct statvfs *stbuf) {
-    (void) path;
-    struct fcache_config *cfg = get_config();
+[[nodiscard]] static int fcache_statfs(const char* path, struct statvfs* stbuf) {
+    (void)path;
+    struct fcache_config* cfg = get_config();
     // Advertise remote size: bypassed writes fail only when remote itself is full.
     if (statvfs(cfg->remote_dir, stbuf) != 0) {
         return -errno;
@@ -561,9 +573,10 @@ static void free_handle(struct fcache_file_handle *fh) {
     return 0;
 }
 
-[[nodiscard]] static int fcache_getattr(const char *path, struct stat *stbuf, struct fuse_file_info *fi) {
-    (void) fi;
-    struct fcache_config *cfg = get_config();
+[[nodiscard]] static int fcache_getattr(const char* path, struct stat* stbuf,
+                                        struct fuse_file_info* fi) {
+    (void)fi;
+    struct fcache_config* cfg = get_config();
     char cpath[PATH_MAX], rpath[PATH_MAX];
 
     if (build_path(cpath, sizeof(cpath), cfg->cache_dir, path) != 0 ||
@@ -572,7 +585,7 @@ static void free_handle(struct fcache_file_handle *fh) {
     }
 
     // Remote-authoritative: missing from remote means nonexistent, stale cache copy or not.
-    (void) cpath;
+    (void)cpath;
     if (stat(rpath, stbuf) == 0) {
         if (cfg->mount_opts.uid_set) stbuf->st_uid = cfg->mount_opts.uid;
         if (cfg->mount_opts.gid_set) stbuf->st_gid = cfg->mount_opts.gid;
@@ -582,14 +595,14 @@ static void free_handle(struct fcache_file_handle *fh) {
     return -errno;
 }
 
-[[nodiscard]] static int fcache_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
-                           off_t offset, struct fuse_file_info *fi,
-                           enum fuse_readdir_flags flags) {
-    (void) offset;
-    (void) fi;
-    (void) flags;
+[[nodiscard]] static int fcache_readdir(const char* path, void* buf, fuse_fill_dir_t filler,
+                                        off_t offset, struct fuse_file_info* fi,
+                                        enum fuse_readdir_flags flags) {
+    (void)offset;
+    (void)fi;
+    (void)flags;
 
-    struct fcache_config *cfg = get_config();
+    struct fcache_config* cfg = get_config();
     char rpath[PATH_MAX], cpath[PATH_MAX];
 
     if (build_path(rpath, sizeof(rpath), cfg->remote_dir, path) != 0 ||
@@ -598,11 +611,11 @@ static void free_handle(struct fcache_file_handle *fh) {
     }
 
     // Remote-only listing: a backend deletion hides the file immediately, stale cache copy or not.
-    DIR *dp = opendir(rpath);
+    DIR* dp = opendir(rpath);
     if (!dp) return -errno;
-    (void) cpath;
+    (void)cpath;
 
-    struct dirent *de;
+    struct dirent* de;
     while ((de = readdir(dp)) != NULL) {
         struct stat st;
         memset(&st, 0, sizeof(st));
@@ -619,8 +632,8 @@ static void free_handle(struct fcache_file_handle *fh) {
     return 0;
 }
 
-[[nodiscard]] static int fcache_open(const char *path, struct fuse_file_info *fi) {
-    struct fcache_config *cfg = get_config();
+[[nodiscard]] static int fcache_open(const char* path, struct fuse_file_info* fi) {
+    struct fcache_config* cfg = get_config();
     char cpath[PATH_MAX], rpath[PATH_MAX];
 
     if (build_path(cpath, sizeof(cpath), cfg->cache_dir, path) != 0 ||
@@ -645,7 +658,7 @@ static void free_handle(struct fcache_file_handle *fh) {
         if (remote_fd >= 0) {
             struct stat st;
             if (fstat(remote_fd, &st) == 0) {
-                struct fcache_file_handle *fh = calloc(1, sizeof(*fh));
+                struct fcache_file_handle* fh = calloc(1, sizeof(*fh));
                 if (fh) {
                     fh->remote_fd = remote_fd;
                     fh->cache_fd = -1;
@@ -673,11 +686,11 @@ static void free_handle(struct fcache_file_handle *fh) {
         }
     }
 
-    const char *target_path = is_cached ? cpath : rpath;
+    const char* target_path = is_cached ? cpath : rpath;
     int other_missing = 0;
     if ((fi->flags & O_TRUNC) != 0 && accmode != O_RDONLY) {
         // Truncate the other copy first so a failure leaves the target untouched.
-        const char *other = is_cached ? rpath : cpath;
+        const char* other = is_cached ? rpath : cpath;
         if (truncate(other, 0) != 0) {
             if (errno != ENOENT) {
                 return -errno;
@@ -694,13 +707,13 @@ static void free_handle(struct fcache_file_handle *fh) {
         if (fstat(fd, &tst) == 0 && (tst.st_mode & 0777) != 0) {
             m = tst.st_mode & 0777;
         }
-        const char *other = is_cached ? rpath : cpath;
+        const char* other = is_cached ? rpath : cpath;
         create_parent_dirs(other);
         int ofd = open(other, O_WRONLY | O_CREAT, m);
         if (ofd >= 0) close(ofd);
     }
 
-    struct fcache_file_handle *fh = new_direct_handle(fd, fi->flags, rpath, cpath, is_cached);
+    struct fcache_file_handle* fh = new_direct_handle(fd, fi->flags, rpath, cpath, is_cached);
     if (!fh) {
         close(fd);
         return -ENOMEM;
@@ -709,10 +722,10 @@ static void free_handle(struct fcache_file_handle *fh) {
     return 0;
 }
 
-[[nodiscard]] static int fcache_read(const char *path, char *buf, size_t size, off_t offset,
-                        struct fuse_file_info *fi) {
-    (void) path;
-    struct fcache_file_handle *fh = (struct fcache_file_handle *)(uintptr_t)fi->fh;
+[[nodiscard]] static int fcache_read(const char* path, char* buf, size_t size, off_t offset,
+                                     struct fuse_file_info* fi) {
+    (void)path;
+    struct fcache_file_handle* fh = (struct fcache_file_handle*)(uintptr_t)fi->fh;
     if (!fh) return -EBADF;
 
     if (fh->is_streaming) {
@@ -732,9 +745,10 @@ static void free_handle(struct fcache_file_handle *fh) {
     if (res < 0) return -err;
     return (int)res;
 }
-// Mirror to remote (recreate if missing); failure fails the user write, never goes silent. Returns -errno.
-[[nodiscard]] static int mirror_to_remote(mode_t cmode, const char *rpath,
-                                         const char *buf, size_t len, off_t offset) {
+// Mirror to remote (recreate if missing); failure fails the user write, never goes silent. Returns
+// -errno.
+[[nodiscard]] static int mirror_to_remote(mode_t cmode, const char* rpath, const char* buf,
+                                          size_t len, off_t offset) {
     int rfd = open(rpath, O_WRONLY);
     if (rfd < 0 && errno == ENOENT) {
         mode_t m = (cmode & 0777) != 0 ? (cmode & 0777) : 0644;
@@ -750,16 +764,16 @@ static void free_handle(struct fcache_file_handle *fh) {
     return 0;
 }
 
-[[nodiscard]] static int fcache_write(const char *path, const char *buf, size_t size, off_t offset,
-                         struct fuse_file_info *fi) {
-
-    struct fcache_file_handle *fh = (struct fcache_file_handle *)(uintptr_t)fi->fh;
+[[nodiscard]] static int fcache_write(const char* path, const char* buf, size_t size, off_t offset,
+                                      struct fuse_file_info* fi) {
+    struct fcache_file_handle* fh = (struct fcache_file_handle*)(uintptr_t)fi->fh;
     if (!fh || fh->is_streaming || fh->cache_fd < 0) return -EBADF;
 
-    struct fcache_config *cfg = get_config();
+    struct fcache_config* cfg = get_config();
     pthread_mutex_lock(&fh->lock);
     ssize_t res = pwrite(fh->cache_fd, buf, size, offset);
-    // Save errno now: ensure_cache_space() clobbers it, and the checks below need the original reason.
+    // Save errno now: ensure_cache_space() clobbers it, and the checks below need the original
+    // reason.
     int e = (res < 0) ? errno : 0;
     if (res < 0 && e == ENOSPC && fh->is_cache_backed) {
         // Cache full: evict (spares the file being grown) and retry.
@@ -797,7 +811,8 @@ static void free_handle(struct fcache_file_handle *fh) {
         if (build_path(rpath, sizeof(rpath), cfg->remote_dir, path) == 0) {
             int mr = mirror_to_remote(cmode, rpath, buf, (size_t)res, offset);
             if (mr != 0) {
-                // Report the mirror failure (never silent); drop the diverged copy, convert best-effort.
+                // Report the mirror failure (never silent); drop the diverged copy, convert
+                // best-effort.
                 pthread_mutex_lock(&fh->lock);
                 if (fh->is_cache_backed && fh->cache_fd == cfd) {
                     if (fh->cache_path) unlink(fh->cache_path);
@@ -812,8 +827,8 @@ static void free_handle(struct fcache_file_handle *fh) {
     return (int)res;
 }
 
-[[nodiscard]] static int fcache_create(const char *path, mode_t mode, struct fuse_file_info *fi) {
-    struct fcache_config *cfg = get_config();
+[[nodiscard]] static int fcache_create(const char* path, mode_t mode, struct fuse_file_info* fi) {
+    struct fcache_config* cfg = get_config();
     char cpath[PATH_MAX], rpath[PATH_MAX];
 
     if (build_path(cpath, sizeof(cpath), cfg->cache_dir, path) != 0 ||
@@ -836,7 +851,7 @@ static void free_handle(struct fcache_file_handle *fh) {
             cfd = open(cpath, fi->flags | O_CREAT, mode);
         }
     }
-    struct fcache_file_handle *fh;
+    struct fcache_file_handle* fh;
     if (cfd >= 0) {
         fh = new_direct_handle(cfd, fi->flags, rpath, cpath, 1);
         if (!fh) {
@@ -857,8 +872,8 @@ static void free_handle(struct fcache_file_handle *fh) {
     return 0;
 }
 
-[[nodiscard]] static int fcache_mkdir(const char *path, mode_t mode) {
-    struct fcache_config *cfg = get_config();
+[[nodiscard]] static int fcache_mkdir(const char* path, mode_t mode) {
+    struct fcache_config* cfg = get_config();
     char cpath[PATH_MAX], rpath[PATH_MAX];
 
     (void)build_path(cpath, sizeof(cpath), cfg->cache_dir, path);
@@ -874,8 +889,8 @@ static void free_handle(struct fcache_file_handle *fh) {
     return 0;
 }
 
-[[nodiscard]] static int fcache_mknod(const char *path, mode_t mode, dev_t rdev) {
-    struct fcache_config *cfg = get_config();
+[[nodiscard]] static int fcache_mknod(const char* path, mode_t mode, dev_t rdev) {
+    struct fcache_config* cfg = get_config();
     char cpath[PATH_MAX], rpath[PATH_MAX];
 
     if (build_path(cpath, sizeof(cpath), cfg->cache_dir, path) != 0 ||
@@ -896,11 +911,11 @@ static void free_handle(struct fcache_file_handle *fh) {
     return 0;
 }
 
-[[nodiscard]] static int fcache_rename(const char *from, const char *to, unsigned int flags) {
+[[nodiscard]] static int fcache_rename(const char* from, const char* to, unsigned int flags) {
     if (flags != 0) {
         return -EINVAL;
     }
-    struct fcache_config *cfg = get_config();
+    struct fcache_config* cfg = get_config();
     char cfrom[PATH_MAX], rfrom[PATH_MAX], cto[PATH_MAX], rto[PATH_MAX];
 
     if (build_path(cfrom, sizeof(cfrom), cfg->cache_dir, from) != 0 ||
@@ -922,8 +937,8 @@ static void free_handle(struct fcache_file_handle *fh) {
     return 0;
 }
 
-[[nodiscard]] static int fcache_unlink(const char *path) {
-    struct fcache_config *cfg = get_config();
+[[nodiscard]] static int fcache_unlink(const char* path) {
+    struct fcache_config* cfg = get_config();
     char cpath[PATH_MAX], rpath[PATH_MAX];
 
     (void)build_path(cpath, sizeof(cpath), cfg->cache_dir, path);
@@ -939,8 +954,8 @@ static void free_handle(struct fcache_file_handle *fh) {
     return 0;
 }
 
-[[nodiscard]] static int fcache_rmdir(const char *path) {
-    struct fcache_config *cfg = get_config();
+[[nodiscard]] static int fcache_rmdir(const char* path) {
+    struct fcache_config* cfg = get_config();
     char cpath[PATH_MAX], rpath[PATH_MAX];
 
     (void)build_path(cpath, sizeof(cpath), cfg->cache_dir, path);
@@ -955,9 +970,9 @@ static void free_handle(struct fcache_file_handle *fh) {
     return 0;
 }
 
-[[nodiscard]] static int fcache_release(const char *path, struct fuse_file_info *fi) {
-    (void) path;
-    struct fcache_file_handle *fh = (struct fcache_file_handle *)(uintptr_t)fi->fh;
+[[nodiscard]] static int fcache_release(const char* path, struct fuse_file_info* fi) {
+    (void)path;
+    struct fcache_file_handle* fh = (struct fcache_file_handle*)(uintptr_t)fi->fh;
     if (!fh) return 0;
 
     if (fh->is_streaming) {
@@ -974,9 +989,9 @@ static void free_handle(struct fcache_file_handle *fh) {
     return 0;
 }
 
-[[nodiscard]] static int fcache_truncate(const char *path, off_t size, struct fuse_file_info *fi) {
-    (void) fi;
-    struct fcache_config *cfg = get_config();
+[[nodiscard]] static int fcache_truncate(const char* path, off_t size, struct fuse_file_info* fi) {
+    (void)fi;
+    struct fcache_config* cfg = get_config();
     char cpath[PATH_MAX], rpath[PATH_MAX];
 
     (void)build_path(cpath, sizeof(cpath), cfg->cache_dir, path);
@@ -990,8 +1005,7 @@ static void free_handle(struct fcache_file_handle *fh) {
             if (stat(cpath, &st) == 0 && (uint64_t)size > (uint64_t)st.st_size) {
                 need = (uint64_t)size - (uint64_t)st.st_size;
             }
-            if (ensure_cache_space(cfg, need, cpath) != 0 ||
-                truncate(cpath, size) != 0) {
+            if (ensure_cache_space(cfg, need, cpath) != 0 || truncate(cpath, size) != 0) {
                 unlink(cpath);
             }
         }
@@ -1022,9 +1036,10 @@ static void free_handle(struct fcache_file_handle *fh) {
     return 0;
 }
 
-[[nodiscard]] static int fcache_utimens(const char *path, const struct timespec tv[2], struct fuse_file_info *fi) {
-    (void) fi;
-    struct fcache_config *cfg = get_config();
+[[nodiscard]] static int fcache_utimens(const char* path, const struct timespec tv[2],
+                                        struct fuse_file_info* fi) {
+    (void)fi;
+    struct fcache_config* cfg = get_config();
     char cpath[PATH_MAX], rpath[PATH_MAX];
 
     (void)build_path(cpath, sizeof(cpath), cfg->cache_dir, path);
@@ -1037,9 +1052,9 @@ static void free_handle(struct fcache_file_handle *fh) {
     return 0;
 }
 
-[[nodiscard]] static int fcache_chmod(const char *path, mode_t mode, struct fuse_file_info *fi) {
-    (void) fi;
-    struct fcache_config *cfg = get_config();
+[[nodiscard]] static int fcache_chmod(const char* path, mode_t mode, struct fuse_file_info* fi) {
+    (void)fi;
+    struct fcache_config* cfg = get_config();
     char cpath[PATH_MAX], rpath[PATH_MAX];
 
     (void)build_path(cpath, sizeof(cpath), cfg->cache_dir, path);
@@ -1052,9 +1067,10 @@ static void free_handle(struct fcache_file_handle *fh) {
     return 0;
 }
 
-[[nodiscard]] static int fcache_chown(const char *path, uid_t uid, gid_t gid, struct fuse_file_info *fi) {
-    (void) fi;
-    struct fcache_config *cfg = get_config();
+[[nodiscard]] static int fcache_chown(const char* path, uid_t uid, gid_t gid,
+                                      struct fuse_file_info* fi) {
+    (void)fi;
+    struct fcache_config* cfg = get_config();
     char cpath[PATH_MAX], rpath[PATH_MAX];
 
     (void)build_path(cpath, sizeof(cpath), cfg->cache_dir, path);
@@ -1070,8 +1086,8 @@ static void free_handle(struct fcache_file_handle *fh) {
 static struct fcache_mount_opts g_mount_opts;
 static uint64_t g_max_cache_bytes;
 
-static void *fcache_init(struct fuse_conn_info *conn, struct fuse_config *fuse_cfg) {
-    (void) fuse_cfg;
+static void* fcache_init(struct fuse_conn_info* conn, struct fuse_config* fuse_cfg) {
+    (void)fuse_cfg;
     if (conn->capable & FUSE_CAP_DONT_MASK) {
         conn->want |= FUSE_CAP_DONT_MASK;
     }
@@ -1079,29 +1095,28 @@ static void *fcache_init(struct fuse_conn_info *conn, struct fuse_config *fuse_c
 }
 
 static const struct fuse_operations fcache_ops = {
-    .getattr  = fcache_getattr,
-    .readdir  = fcache_readdir,
-    .open     = fcache_open,
-    .read     = fcache_read,
-    .write    = fcache_write,
-    .create   = fcache_create,
-    .mknod    = fcache_mknod,
-    .unlink   = fcache_unlink,
-    .rename   = fcache_rename,
-    .mkdir    = fcache_mkdir,
-    .rmdir    = fcache_rmdir,
-    .release  = fcache_release,
+    .getattr = fcache_getattr,
+    .readdir = fcache_readdir,
+    .open = fcache_open,
+    .read = fcache_read,
+    .write = fcache_write,
+    .create = fcache_create,
+    .mknod = fcache_mknod,
+    .unlink = fcache_unlink,
+    .rename = fcache_rename,
+    .mkdir = fcache_mkdir,
+    .rmdir = fcache_rmdir,
+    .release = fcache_release,
     .truncate = fcache_truncate,
-    .chmod    = fcache_chmod,
-    .chown    = fcache_chown,
-    .utimens  = fcache_utimens,
-    .statfs   = fcache_statfs,
-    .init     = fcache_init,
+    .chmod = fcache_chmod,
+    .chown = fcache_chown,
+    .utimens = fcache_utimens,
+    .statfs = fcache_statfs,
+    .init = fcache_init,
 };
 
-
-static struct fuse *g_fuse;
-static struct fuse_session *g_session;
+static struct fuse* g_fuse;
+static struct fuse_session* g_session;
 static pthread_t g_sigthread;
 static volatile sig_atomic_t g_unmounted;
 static char g_mountpoint[PATH_MAX];
@@ -1110,13 +1125,13 @@ static time_t g_first_sig;
 
 #define FCACHE_SIG_GRACE_SECONDS 3
 
-static void phase_log(const char *msg) {
-    fprintf(stderr, "fcache: [+%lds] %s\n",
-            (long)(time(NULL) - g_start_time), msg);
+static void phase_log(const char* msg) {
+    fprintf(stderr, "fcache: [+%lds] %s\n", (long)(time(NULL) - g_start_time), msg);
 }
 
-// sigwait thread: first signal exits the session AND unmounts, since exit alone stalls libfuse < 3.18 on Bionic.
-static void *signal_thread(void *arg) {
+// sigwait thread: first signal exits the session AND unmounts, since exit alone stalls libfuse
+// < 3.18 on Bionic.
+static void* signal_thread(void* arg) {
     (void)arg;
     sigset_t set;
     sigemptyset(&set);
@@ -1136,14 +1151,16 @@ static void *signal_thread(void *arg) {
                 fuse_session_exit(g_session);
             }
             if (g_fuse) {
-                // Plain umount first: under proot, libfuse's MNT_FORCE can fail while plain umount succeeds.
+                // Plain umount first: under proot, libfuse's MNT_FORCE can fail while plain umount
+                // succeeds.
                 umount2(g_mountpoint, 0);
                 fuse_unmount(g_fuse);
                 g_unmounted = 1;
             }
         } else if (now - g_first_sig >= FCACHE_SIG_GRACE_SECONDS) {
-            phase_log("still exiting, force quitting "
-                      "(stale mount may need fusermount -u)");
+            phase_log(
+                "still exiting, force quitting "
+                "(stale mount may need fusermount -u)");
             _exit(128 + sig);
         } else if (g_session) {
             fuse_session_exit(g_session);
@@ -1163,14 +1180,12 @@ static void block_exit_signals(void) {
     signal(SIGPIPE, SIG_IGN);
 }
 
-int main(int argc, char *argv[]) {
-    static const struct option long_opts[] = {
-        { "foreground", no_argument,       NULL, 'f' },
-        { "debug",      no_argument,       NULL, 'd' },
-        { "option",     required_argument, NULL, 'o' },
-        { "help",       no_argument,       NULL, 'h' },
-        { NULL, 0, NULL, 0 }
-    };
+int main(int argc, char* argv[]) {
+    static const struct option long_opts[] = {{"foreground", no_argument, NULL, 'f'},
+                                              {"debug", no_argument, NULL, 'd'},
+                                              {"option", required_argument, NULL, 'o'},
+                                              {"help", no_argument, NULL, 'h'},
+                                              {NULL, 0, NULL, 0}};
 
     int opt;
     int foreground = 0;
@@ -1181,23 +1196,23 @@ int main(int argc, char *argv[]) {
 
     while ((opt = getopt_long(argc, argv, "fdo:h", long_opts, NULL)) != -1) {
         switch (opt) {
-        case 'f':
-            foreground = 1;
-            break;
-        case 'd':
-            debug = 1;
-            break;
-        case 'o':
-            if (parse_mount_opts(optarg, &g_mount_opts, &g_max_cache_bytes) != 0) {
+            case 'f':
+                foreground = 1;
+                break;
+            case 'd':
+                debug = 1;
+                break;
+            case 'o':
+                if (parse_mount_opts(optarg, &g_mount_opts, &g_max_cache_bytes) != 0) {
+                    return 1;
+                }
+                break;
+            case 'h':
+                usage(argv[0]);
+                return 0;
+            default:
+                usage(argv[0]);
                 return 1;
-            }
-            break;
-        case 'h':
-            usage(argv[0]);
-            return 0;
-        default:
-            usage(argv[0]);
-            return 1;
         }
     }
 
@@ -1218,28 +1233,28 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    const char *mountpoint = argv[optind + 2];
+    const char* mountpoint = argv[optind + 2];
     // Absolute: libfuse chdir("/")s, so a relative mountpoint would dangle at unmount time.
     static char mount_abs[PATH_MAX];
     if (!realpath(mountpoint, mount_abs)) {
-        fprintf(stderr, "fcache: mountpoint '%s': %s\n",
-                mountpoint, strerror(errno));
+        fprintf(stderr, "fcache: mountpoint '%s': %s\n", mountpoint, strerror(errno));
         return 1;
     }
     mountpoint = mount_abs;
     snprintf(g_mountpoint, sizeof(g_mountpoint), "%s", mount_abs);
 
-    // Only fuse-known opts here (ours consumed above); mountpoint excluded, -f is ours, -d is -odebug.
+    // Only fuse-known opts here (ours consumed above); mountpoint excluded, -f is ours, -d is
+    // -odebug.
     int fuse_argc = 0;
-    char *fuse_argv[16];
-    char *uid_opt = NULL;
-    char *gid_opt = NULL;
-    char *subtype_opt = NULL;
-    char *progcopy = strdup(argv[0]);
+    char* fuse_argv[16];
+    char* uid_opt = NULL;
+    char* gid_opt = NULL;
+    char* subtype_opt = NULL;
+    char* progcopy = strdup(argv[0]);
     fuse_argv[fuse_argc++] = argv[0];
 
     if (progcopy) {
-        char *base = basename(progcopy);
+        char* base = basename(progcopy);
         subtype_opt = malloc(strlen(base) + 16);
         if (subtype_opt) {
             snprintf(subtype_opt, strlen(base) + 16, "-osubtype=%s", base);
@@ -1284,10 +1299,10 @@ int main(int argc, char *argv[]) {
     // Daemon must not strip bits; create/mkdir/mknod apply the umask explicitly.
     umask(0);
 
-    // Same bootstrap as fuse_main, minus libfuse signal handling (dedicated sigwait thread instead).
+    // Same bootstrap as fuse_main, minus libfuse signal handling (dedicated sigwait thread
+    // instead).
     struct fuse_args fargs = FUSE_ARGS_INIT(fuse_argc, fuse_argv);
-    struct fuse *fh_fuse = fuse_new(&fargs, &fcache_ops,
-                                    sizeof(fcache_ops), &cfg);
+    struct fuse* fh_fuse = fuse_new(&fargs, &fcache_ops, sizeof(fcache_ops), &cfg);
     if (!fh_fuse) {
         free(uid_opt);
         free(gid_opt);
@@ -1322,13 +1337,13 @@ int main(int argc, char *argv[]) {
         free(subtype_opt);
         return 1;
     }
-    // Detached: -std=c23 hides pthread_cancel on Bionic, and joining a sigwait-blocked thread needs it.
+    // Detached: -std=c23 hides pthread_cancel on Bionic, and joining a sigwait-blocked thread needs
+    // it.
     pthread_detach(g_sigthread);
 
     {
         char msg[PATH_MAX + 64];
-        snprintf(msg, sizeof(msg), "mounted on %s, event loop starting",
-                 mountpoint);
+        snprintf(msg, sizeof(msg), "mounted on %s, event loop starting", mountpoint);
         phase_log(msg);
     }
 
@@ -1340,8 +1355,7 @@ int main(int argc, char *argv[]) {
 
     {
         char msg[64];
-        snprintf(msg, sizeof(msg), "event loop exited (res=%d), unmounting",
-                 res);
+        snprintf(msg, sizeof(msg), "event loop exited (res=%d), unmounting", res);
         phase_log(msg);
     }
     // A second unmount would only print libfuse's EINVAL noise.
@@ -1359,4 +1373,3 @@ int main(int argc, char *argv[]) {
 
     return res;
 }
-
