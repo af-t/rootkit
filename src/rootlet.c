@@ -231,6 +231,7 @@ static int attach_image(const char* img_path, char* node, size_t node_size) {
 
     /* Cosmetic: makes `losetup -l` show the backing file, truncated to fit. */
     memset(&info, 0, sizeof(info));
+    info.lo_flags = LO_FLAGS_AUTOCLEAR;
     name_len = strlen(img_path);
     if (name_len >= sizeof(info.lo_file_name)) name_len = sizeof(info.lo_file_name) - 1;
     memcpy(info.lo_file_name, img_path, name_len);
@@ -578,7 +579,7 @@ static void do_mount(void) {
 }
 
 static int umount_soft(const char* target) {
-    if (umount2(target, 0) != 0) {
+    if (umount2(target, MNT_DETACH) != 0) {
         fprintf(stderr, "umount %s: %s\n", target, strerror(errno));
         return -1;
     }

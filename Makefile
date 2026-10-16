@@ -9,6 +9,7 @@ PREFIX  ?= /usr/local
 
 FUSE3_CFLAGS := $(shell pkg-config --cflags fuse3 2>/dev/null)
 FUSE3_LIBS   := $(shell pkg-config --libs fuse3 2>/dev/null)
+HAVE_FUSE3   := $(shell pkg-config --exists fuse3 2>/dev/null && echo 1 || echo 0)
 
 # Profile-guided optimization:
 #   make PGO=generate [PROFDIR=...]
@@ -65,7 +66,12 @@ HDR     := header/io.h header/tty.h header/fwd.h
 
 .PHONY: all rootlet sudo connect fcache install clean distclean pgo-merge
 
+ifeq ($(HAVE_FUSE3),1)
 all: rootlet sudo connect fcache
+else
+all: rootlet sudo connect
+$(info Note: fcache skipped (fuse3 development headers not found))
+endif
 
 rootlet: $(DIST_DIR)/$(TARGET)
 

@@ -33,6 +33,8 @@
 #define ROOT_HOME "/data/data/com.termux/files/home/.suroot"
 #define ROOT_TMP ROOT_HOME "/.tmp"
 #define DEFAULT_SHELL "/data/data/com.termux/files/usr/bin/bash"
+#define FALLBACK_SHELL "/system/bin/sh"
+#define SYSTEM_PATH "/system/bin:/system/xbin"
 
 #define MAX_ENV_SIZE (1u << 20) /* cap on the client-supplied env blob */
 #define MAX_ARGS 128
@@ -180,12 +182,24 @@ static void daemonize(void) {
     }
 }
 
-/* Apply the client's environment into a root child, dropping LD_* so a caller
-   cannot inject a preload into the privileged exec, and TERMUX_EXEC__* since
-   the privileged exec runs without libtermux-exec (LD_PRELOAD is cleared) to
-   refresh it: a stale TERMUX_EXEC__PROC_SELF_EXE from the client would still
-   name the client's own binary, and a program that trusts it over a linker-
-   shadowed /proc/self/exe would misidentify itself. */
+/* Check if environment variable matches the whitelist: TERM, COLORTERM, PATH, LANG, SHELL, LC_*. */
+static int is_whitelisted_env(const char* name, size_t len) {
+    if (len == 4 && memcmp(name, "TERM", 4) == 0) return 1;
+    if (len == 9 && memcmp(name, "COLORTERM", 9) == 0) return 1;
+    if (len == 4 && memcmp(name, "PATH", 4) == 0) return 1;
+    if (len == 4 && memcmp(name, "LANG", 4) == 0) return 1;
+    if (len == 5 && memcmp(name, "SHELL", 5) == 0) return 1;
+    if (len >= 3 && memcmp(name, "LC_", 3) == 0) return 1;
+    return 0;
+}
+
+static int is_whitelisted_entry(const char* entry) {
+    const char* eq = strchr(entry, '=');
+    if (!eq) return 0;
+    return is_whitelisted_env(entry, (size_t)(eq - entry));
+}
+
+/* Apply client's whitelisted environment variables into the child. */
 static void apply_environment(const char* env_buf, uint32_t env_len) {
     const char* p = env_buf;
     const char* end = env_buf + env_len;
@@ -198,14 +212,15 @@ static void apply_environment(const char* env_buf, uint32_t env_len) {
             break;
 
         const char* eq = memchr(p, '=', klen);
-        if (eq && strncmp(p, "LD_", 3) != 0 && strncmp(p, "TERMUX_EXEC__", 13) != 0) {
+        if (eq) {
             size_t nlen = (size_t)(eq - p);
-            char name[256];
-
-            if (nlen < sizeof(name)) {
-                memcpy(name, p, nlen);
-                name[nlen] = '\0';
-                setenv(name, eq + 1, 1);
+            if (is_whitelisted_env(p, nlen)) {
+                char name[256];
+                if (nlen < sizeof(name)) {
+                    memcpy(name, p, nlen);
+                    name[nlen] = '\0';
+                    setenv(name, eq + 1, 1);
+                }
             }
         }
         p += klen + 1;
@@ -247,12 +262,49 @@ static void drop_privileges(const struct sudo_req* req) {
     }
 }
 
+/* Configure environment for a non-root child, ensuring safe defaults. */
+static void setup_user_env(const struct sudo_req* req) {
+    struct passwd* pw = req->uid != 0 ? getpwuid(req->uid) : NULL;
+    char name_buf[32];
+    const char* user_name;
+    const char* home_dir;
+    const char* cur_path;
+
+    if (pw && pw->pw_name && pw->pw_name[0] != '\0') {
+        user_name = pw->pw_name;
+    } else {
+        snprintf(name_buf, sizeof(name_buf), "%u", (unsigned)req->uid);
+        user_name = name_buf;
+    }
+    setenv("USER", user_name, 1);
+    setenv("LOGNAME", user_name, 1);
+
+    if (pw && pw->pw_dir && pw->pw_dir[0] != '\0')
+        home_dir = pw->pw_dir;
+    else
+        home_dir = "/data/local/tmp";
+    setenv("HOME", home_dir, 1);
+
+    setenv("TMPDIR", "/data/local/tmp", 1);
+
+    cur_path = getenv("PATH");
+    if (!cur_path || cur_path[0] == '\0') {
+        setenv("PATH", SYSTEM_PATH, 1);
+    } else if (strstr(cur_path, "/system/bin") == NULL) {
+        char path_buf[PATH_MAX];
+        snprintf(path_buf, sizeof(path_buf), "%s:%s", cur_path, SYSTEM_PATH);
+        setenv("PATH", path_buf, 1);
+    }
+}
+
 /* Overrides client HOME/TMPDIR; call after apply_environment. */
 static void setup_root_env(void) {
     mkdir(ROOT_HOME, 0700);
     mkdir(ROOT_TMP, 0700);
     setenv("HOME", ROOT_HOME, 1);
     setenv("TMPDIR", ROOT_TMP, 1);
+    setenv("USER", "root", 1);
+    setenv("LOGNAME", "root", 1);
 }
 
 /* Best-effort escape from the caller's cgroup into init's (PID 1) cgroup, so
@@ -459,34 +511,45 @@ static void do_exec(struct sudo_req* req, char* env_buf, uint32_t env_size) {
     int argi = 0;
     char* exec_path;
     char* shell;
+    const char* home;
 
     if (env_buf) apply_environment(env_buf, env_size);
     drop_privileges(req);
 
-    if (req->uid == 0) setup_root_env();
+    if (req->uid == 0)
+        setup_root_env();
+    else
+        setup_user_env(req);
 
-    if (!req->flag_i) {
+    home = getenv("HOME");
+    if (!home || home[0] == '\0') home = "/";
+
+    if (req->flag_i) {
+        if (chdir(home) != 0 && chdir("/data/local/tmp") != 0 && chdir("/") != 0) {
+            /* stay in the current directory */
+        }
+    } else {
         size_t cwd_len = strnlen(req->cwd, sizeof(req->cwd));
-
-        if (cwd_len > 0 && cwd_len < sizeof(req->cwd) && chdir(req->cwd) != 0)
-            fprintf(stderr, "sudo: warning: could not change directory to %s: %s\n", req->cwd,
-                    strerror(errno));
+        if (cwd_len == 0 || cwd_len >= sizeof(req->cwd) || chdir(req->cwd) != 0) {
+            if (chdir(home) != 0 && chdir("/data/local/tmp") != 0 && chdir("/") != 0) {
+                /* stay in current directory */
+            }
+        }
     }
 
-    /* Read SHELL only after the client's environment is in place. */
+    /* Read SHELL only after environment setup. Fall back if chosen shell is inaccessible. */
     shell = getenv("SHELL");
-    if (!shell) shell = DEFAULT_SHELL;
+    if (!shell || access(shell, X_OK) != 0) {
+        if (access(DEFAULT_SHELL, X_OK) == 0)
+            shell = DEFAULT_SHELL;
+        else
+            shell = FALLBACK_SHELL;
+    }
     exec_path = shell;
 
     if (req->flag_i) {
         const char* base = strrchr(shell, '/');
         static char login_argv0[64];
-
-        setenv("USER", "root", 1);
-        setenv("LOGNAME", "root", 1);
-        if (chdir(ROOT_HOME) != 0 && chdir("/") != 0) {
-            /* stay in the current directory */
-        }
 
         base = base ? base + 1 : shell;
         snprintf(login_argv0, sizeof(login_argv0), "-%s", base);
@@ -1089,7 +1152,9 @@ int main(int argc, char* argv[]) {
     }
 
     uint32_t env_size = 0;
-    for (char** e = environ; *e != NULL; e++) env_size += strlen(*e) + 1;
+    for (char** e = environ; *e != NULL; e++) {
+        if (is_whitelisted_entry(*e)) env_size += strlen(*e) + 1;
+    }
 
     if (write_all(socket_fd, &env_size, sizeof(env_size)) != 0) {
         fprintf(stderr, "sudo: failed to send environment\n");
@@ -1097,10 +1162,12 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     for (char** e = environ; *e != NULL; e++) {
-        if (write_all(socket_fd, *e, strlen(*e) + 1) != 0) {
-            fprintf(stderr, "sudo: failed to send environment\n");
-            close(socket_fd);
-            return 1;
+        if (is_whitelisted_entry(*e)) {
+            if (write_all(socket_fd, *e, strlen(*e) + 1) != 0) {
+                fprintf(stderr, "sudo: failed to send environment\n");
+                close(socket_fd);
+                return 1;
+            }
         }
     }
 
