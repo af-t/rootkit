@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ftw.h>
 #include <fuse3/fuse.h>
 #include <fuse3/fuse_lowlevel.h>
 #include <getopt.h>
@@ -29,6 +30,7 @@
 struct fcache_mount_opts {
     int allow_other;
     int default_permissions;
+    int no_default_permissions;
     uid_t uid;
     gid_t gid;
     mode_t umask;
@@ -39,6 +41,7 @@ struct fcache_mount_opts {
 
 struct fcache_config {
     char cache_dir[PATH_MAX];
+    char tmp_dir[PATH_MAX];
     char remote_dir[PATH_MAX];
     int remote_dirfd;
     // 0 = no quota; bounded only by filesystem free space (set via -o cache_size=256M).
@@ -73,6 +76,9 @@ struct fcache_file_handle {
 static pthread_mutex_t g_evict_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_streams_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct fcache_file_handle* g_active_streams;
+static uint64_t g_cache_est;
+
+#define FCACHE_TMP_DIR ".fcache-tmp"
 
 static void usage(const char* prog) {
     fprintf(stderr,
@@ -84,6 +90,10 @@ static void usage(const char* prog) {
             "  -o opt[,opt...] mount options (comma-separated):\n"
             "                  allow_other         allow access to other users\n"
             "                  default_permissions enable permission checking by kernel\n"
+            "                                      (implied by allow_other)\n"
+            "                  no_default_permissions\n"
+            "                                      with allow_other, skip kernel checks:\n"
+            "                                      every user acts with fcache's rights\n"
             "                  uid=N               set mount point owner uid\n"
             "                  gid=N               set mount point owner gid\n"
             "                  umask=NNN           file creation mask, overrides caller umask\n"
@@ -130,26 +140,52 @@ static void usage(const char* prog) {
     return 0;
 }
 
+[[nodiscard]] static int parse_number(const char* s, int base, unsigned long max,
+                                      unsigned long* out) {
+    if (!s || !*s || *s == '-' || *s == '+' || isspace((unsigned char)*s)) return -EINVAL;
+    errno = 0;
+    char* end = NULL;
+    unsigned long v = strtoul(s, &end, base);
+    if (errno != 0 || end == s || *end != '\0' || v > max) return -EINVAL;
+    *out = v;
+    return 0;
+}
+
 static int parse_mount_opts(const char* optstr, struct fcache_mount_opts* opts,
                             uint64_t* max_cache_bytes) {
     char* copy = strdup(optstr);
     if (!copy) return -ENOMEM;
 
-    char* token = strtok(copy, ",");
+    char* saveptr = NULL;
+    char* token = strtok_r(copy, ",", &saveptr);
     while (token) {
         if (strcmp(token, "allow_other") == 0) {
             opts->allow_other = 1;
         } else if (strcmp(token, "default_permissions") == 0) {
             opts->default_permissions = 1;
-        } else if (strncmp(token, "uid=", 4) == 0) {
-            opts->uid = (uid_t)strtoul(token + 4, NULL, 10);
-            opts->uid_set = 1;
-        } else if (strncmp(token, "gid=", 4) == 0) {
-            opts->gid = (gid_t)strtoul(token + 4, NULL, 10);
-            opts->gid_set = 1;
-        } else if (strncmp(token, "umask=", 6) == 0) {
-            opts->umask = (mode_t)strtoul(token + 6, NULL, 8);
-            opts->umask_set = 1;
+        } else if (strncmp(token, "uid=", 4) == 0 || strncmp(token, "gid=", 4) == 0 ||
+                   strncmp(token, "umask=", 6) == 0) {
+            int is_umask = (token[0] == 'u' && token[1] == 'm');
+            const char* val = token + (is_umask ? 6 : 4);
+            unsigned long v = 0;
+            unsigned long max = is_umask ? 0777UL : (unsigned long)UINT32_MAX - 1;
+            if (parse_number(val, is_umask ? 8 : 10, max, &v) != 0) {
+                fprintf(stderr, "fcache: invalid mount option: %s\n", token);
+                free(copy);
+                return -EINVAL;
+            }
+            if (is_umask) {
+                opts->umask = (mode_t)v;
+                opts->umask_set = 1;
+            } else if (token[0] == 'u') {
+                opts->uid = (uid_t)v;
+                opts->uid_set = 1;
+            } else {
+                opts->gid = (gid_t)v;
+                opts->gid_set = 1;
+            }
+        } else if (strcmp(token, "no_default_permissions") == 0) {
+            opts->no_default_permissions = 1;
         } else if (strncmp(token, "cache_size=", 11) == 0) {
             if (parse_size(token + 11, max_cache_bytes) != 0) {
                 fprintf(stderr, "fcache: invalid cache_size: %s\n", token + 11);
@@ -161,7 +197,7 @@ static int parse_mount_opts(const char* optstr, struct fcache_mount_opts* opts,
             free(copy);
             return -EINVAL;
         }
-        token = strtok(NULL, ",");
+        token = strtok_r(NULL, ",", &saveptr);
     }
 
     free(copy);
@@ -190,6 +226,13 @@ static int parse_mount_opts(const char* optstr, struct fcache_mount_opts* opts,
                                           const char* path) {
     if (!path || has_dotdot_segment(path)) {
         return -EPERM;
+    }
+    const char* p = path;
+    while (*p == '/') p++;
+    size_t tlen = strlen(FCACHE_TMP_DIR);
+    if (size > 0 && strncmp(p, FCACHE_TMP_DIR, tlen) == 0 && (p[tlen] == '\0' || p[tlen] == '/')) {
+        dest[0] = '\0';
+        return 0;
     }
     int n = (strcmp(base, "/") == 0) ? snprintf(dest, size, "%s", path)
                                      : snprintf(dest, size, "%s%s", base, path);
@@ -352,30 +395,28 @@ static void touch_for_lru(const char* cpath) {
     (void)utimensat(AT_FDCWD, cpath, tv, AT_SYMLINK_NOFOLLOW);
 }
 
-[[nodiscard]] static int is_tmp_name(const char* name) { return strstr(name, ".tmp.") != NULL; }
-
 struct cache_entry {
     char path[PATH_MAX];
     uint64_t size;
     time_t atime;
 };
 
-static void scan_dir(const char* dir, const char* except, struct cache_entry** list, size_t* n,
-                     size_t* cap) {
+static void scan_dir(const char* dir, const char* skip_dir, const char* except,
+                     struct cache_entry** list, size_t* n, size_t* cap) {
     DIR* dp = opendir(dir);
     if (!dp) return;
     struct dirent* de;
     while ((de = readdir(dp)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-        if (is_tmp_name(de->d_name)) continue;
         char full[PATH_MAX];
         int m = snprintf(full, sizeof(full), "%s/%s", dir, de->d_name);
         if (m < 0 || (size_t)m >= sizeof(full)) continue;
         if (except && strcmp(full, except) == 0) continue;
+        if (skip_dir && strcmp(full, skip_dir) == 0) continue;
         struct stat st;
         if (lstat(full, &st) != 0) continue;
         if (S_ISDIR(st.st_mode)) {
-            scan_dir(full, except, list, n, cap);
+            scan_dir(full, skip_dir, except, list, n, cap);
         } else if (S_ISREG(st.st_mode)) {
             if (*n >= *cap) {
                 size_t ncap = *cap ? *cap * 2 : 64;
@@ -412,10 +453,21 @@ static int cmp_atime(const void* a, const void* b) {
     return cache_fs_total(cfg);
 }
 
+[[nodiscard]] static uint64_t inflight_bytes(const struct fcache_file_handle* self) {
+    uint64_t total = 0;
+    pthread_mutex_lock(&g_streams_mutex);
+    for (struct fcache_file_handle* s = g_active_streams; s != NULL; s = s->stream_next) {
+        if (s != self && s->file_size > 0) total += (uint64_t)s->file_size;
+    }
+    pthread_mutex_unlock(&g_streams_mutex);
+    return total;
+}
+
 // Free `need` bytes via eviction (`except` spared, no fh lock held); -ENOSPC means bypass, not fail
 // I/O.
-[[nodiscard]] static int ensure_cache_space(struct fcache_config* cfg, uint64_t need,
-                                            const char* except) {
+[[nodiscard]] static int ensure_cache_space_for(struct fcache_config* cfg, uint64_t need,
+                                                const char* except,
+                                                const struct fcache_file_handle* self) {
     pthread_mutex_lock(&g_evict_mutex);
 
     uint64_t cap = cache_capacity(cfg);
@@ -434,8 +486,11 @@ static int cmp_atime(const void* a, const void* b) {
     struct cache_entry* list = NULL;
     size_t n = 0, listcap = 0;
     if (cfg->max_cache_bytes > 0 || fs_free < need) {
-        scan_dir(cfg->cache_dir, except, &list, &n, &listcap);
+        scan_dir(cfg->cache_dir, cfg->tmp_dir, except, &list, &n, &listcap);
         for (size_t i = 0; i < n; i++) use += list[i].size;
+    }
+    if (cfg->max_cache_bytes > 0) {
+        use += inflight_bytes(self);
     }
 
     // `except` still occupies quota although unevictable; count it.
@@ -479,8 +534,30 @@ static int cmp_atime(const void* a, const void* b) {
     }
 
     free(list);
+    if (enough && cfg->max_cache_bytes > 0) {
+        g_cache_est = use + excl + need;
+    }
     pthread_mutex_unlock(&g_evict_mutex);
     return enough ? 0 : -ENOSPC;
+}
+
+[[nodiscard]] static int ensure_cache_space(struct fcache_config* cfg, uint64_t need,
+                                            const char* except) {
+    return ensure_cache_space_for(cfg, need, except, NULL);
+}
+
+[[nodiscard]] static int reserve_cache_space(struct fcache_config* cfg, uint64_t need,
+                                             const char* except,
+                                             const struct fcache_file_handle* self) {
+    if (cfg->max_cache_bytes == 0) return 0;
+    pthread_mutex_lock(&g_evict_mutex);
+    if (need <= cfg->max_cache_bytes && g_cache_est <= cfg->max_cache_bytes - need) {
+        g_cache_est += need;
+        pthread_mutex_unlock(&g_evict_mutex);
+        return 0;
+    }
+    pthread_mutex_unlock(&g_evict_mutex);
+    return ensure_cache_space_for(cfg, need, except, self);
 }
 
 [[nodiscard]] static void* cache_worker(void* arg) {
@@ -539,8 +616,6 @@ static int cmp_atime(const void* a, const void* b) {
     memcpy(dst, fh->cache_path, sizeof(dst));
     char* rpath = fh->rel_path;
     char* cpath = fh->cache_path;
-    fh->rel_path = NULL;
-    fh->cache_path = NULL;
     pthread_mutex_unlock(&fh->lock);
 
     if (cfd >= 0) {
@@ -580,46 +655,93 @@ static int cmp_atime(const void* a, const void* b) {
     return NULL;
 }
 
-static void sweep_stale_tmps(const char* cache_path) {
-    const char* base = strrchr(cache_path, '/');
-    base = base ? base + 1 : cache_path;
+static int remove_tree_entry(const char* path, const struct stat* st, int type,
+                             struct FTW* ftw) {
+    (void)st;
+    (void)type;
+    (void)ftw;
+    (void)remove(path);
+    return 0;
+}
 
-    char dir[PATH_MAX], prefix[PATH_MAX];
-    snprintf(dir, sizeof(dir), "%s", cache_path);
-    char* slash = strrchr(dir, '/');
-    if (slash) {
-        *slash = 0;
-    } else {
+static void remove_cache_tree(const char* path) {
+    (void)nftw(path, remove_tree_entry, 16, FTW_DEPTH | FTW_PHYS);
+}
+
+static void create_cache_parent_dirs(struct fcache_config* cfg, const char* cache_path) {
+    size_t base = strlen(cfg->cache_dir);
+    if (strncmp(cache_path, cfg->cache_dir, base) != 0 || cache_path[base] != '/') {
         return;
     }
-    int n = snprintf(prefix, sizeof(prefix), "%s.tmp.%d.", base, getpid());
-    if (n < 0 || (size_t)n >= sizeof(prefix)) {
+    char tmp[PATH_MAX];
+    int n = snprintf(tmp, sizeof(tmp), "%s", cache_path);
+    if (n < 0 || (size_t)n >= sizeof(tmp)) {
         return;
     }
-    size_t plen = (size_t)n;
+    char* last = strrchr(tmp, '/');
+    if (!last || last <= tmp + base) {
+        return;
+    }
+    *last = 0;
+    for (char* p = tmp + base + 1;; p++) {
+        if (*p != '/' && *p != '\0') continue;
+        char saved = *p;
+        *p = 0;
+        if (mkdir(tmp, 0755) != 0 && errno == EEXIST) {
+            struct stat st;
+            if (lstat(tmp, &st) == 0 && !S_ISDIR(st.st_mode)) {
+                (void)unlink(tmp);
+                (void)mkdir(tmp, 0755);
+            }
+        }
+        *p = saved;
+        if (saved == '\0') break;
+    }
+}
 
-    DIR* dp = opendir(dir);
+static void sweep_tmp_dir(struct fcache_config* cfg) {
+    DIR* dp = opendir(cfg->tmp_dir);
     if (!dp) {
         return;
     }
     struct dirent* de;
     while ((de = readdir(dp)) != NULL) {
-        if (strncmp(de->d_name, prefix, plen) != 0) {
-            continue;
-        }
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
         char victim[PATH_MAX];
-        int m = snprintf(victim, sizeof(victim), "%s/%s", dir, de->d_name);
-        if (m < 0 || (size_t)m >= sizeof(victim)) {
-            continue;
-        }
-        unlink(victim);
+        int m = snprintf(victim, sizeof(victim), "%s/%s", cfg->tmp_dir, de->d_name);
+        if (m < 0 || (size_t)m >= sizeof(victim)) continue;
+        remove_cache_tree(victim);
     }
     closedir(dp);
 }
 
+static void drop_cache_entry(const char* cpath) {
+    struct stat cst;
+    if (lstat(cpath, &cst) != 0) return;
+    if (S_ISDIR(cst.st_mode)) {
+        remove_cache_tree(cpath);
+    } else {
+        (void)unlink(cpath);
+    }
+}
+
+[[nodiscard]] static int cache_matches_remote(struct fcache_config* cfg, const char* cpath,
+                                              const char* rel) {
+    struct stat cst, rst;
+    if (lstat(cpath, &cst) != 0) return 0;
+    if (S_ISREG(cst.st_mode) && fstatat(cfg->remote_dirfd, rel, &rst, 0) == 0 &&
+        S_ISREG(rst.st_mode) && same_file_version(&cst, &rst)) {
+        return 1;
+    }
+    if (S_ISREG(cst.st_mode)) {
+        (void)unlink(cpath);
+    }
+    return 0;
+}
+
 [[nodiscard]] static int start_background_cache(struct fcache_config* cfg,
                                                 struct fcache_file_handle* fh, mode_t src_mode) {
-    int n = snprintf(fh->tmp_path, sizeof(fh->tmp_path), "%s.tmp.%d.%p", fh->cache_path, getpid(),
+    int n = snprintf(fh->tmp_path, sizeof(fh->tmp_path), "%s/%d.%p", cfg->tmp_dir, getpid(),
                      (void*)fh);
     if (n < 0 || (size_t)n >= sizeof(fh->tmp_path)) {
         return -ENAMETOOLONG;
@@ -633,21 +755,22 @@ static void sweep_stale_tmps(const char* cache_path) {
     if (stream_register_if_unique(fh) != 0) {
         return -EEXIST;
     }
-    if (ensure_cache_space(cfg, need, NULL) != 0) {
+    int space = (cfg->max_cache_bytes > 0) ? reserve_cache_space(cfg, need, NULL, fh)
+                                           : ensure_cache_space_for(cfg, need, NULL, fh);
+    if (space != 0) {
         stream_unregister(fh);
         return -ENOSPC;
     }
 
     // Serialize check-and-create with eviction under one lock.
     pthread_mutex_lock(&g_evict_mutex);
-    create_parent_dirs_at(AT_FDCWD, fh->cache_path);
-    sweep_stale_tmps(fh->cache_path);
+    create_cache_parent_dirs(cfg, fh->cache_path);
 
     mode_t tmp_mode = (src_mode & 0777) != 0 ? (src_mode & 0777) : 0644;
     int fd = open(fh->tmp_path, O_WRONLY | O_CREAT | O_TRUNC, tmp_mode);
     if (fd < 0 && errno == ENOSPC) {
         pthread_mutex_unlock(&g_evict_mutex);
-        if (ensure_cache_space(cfg, need, NULL) != 0) {
+        if (ensure_cache_space_for(cfg, need, NULL, fh) != 0) {
             stream_unregister(fh);
             return -ENOSPC;
         }
@@ -836,7 +959,7 @@ static void free_handle(struct fcache_file_handle* fh) {
             if (S_ISREG(cst.st_mode) && same_file_version(&cst, &rst)) {
                 is_cached = 1;
             } else {
-                unlink(cpath);
+                drop_cache_entry(cpath);
             }
         }
     }
@@ -911,7 +1034,7 @@ static void free_handle(struct fcache_file_handle* fh) {
             int ofd = openat(cfg->remote_dirfd, rel, O_WRONLY | O_CREAT | O_CLOEXEC, m);
             if (ofd >= 0) close(ofd);
         } else {
-            create_parent_dirs_at(AT_FDCWD, cpath);
+            create_cache_parent_dirs(cfg, cpath);
             int ofd = open(cpath, O_WRONLY | O_CREAT | O_CLOEXEC, m);
             if (ofd >= 0) close(ofd);
         }
@@ -994,6 +1117,19 @@ static void free_handle(struct fcache_file_handle* fh) {
     if (!fh->is_cache_backed && fh->cache_path) {
         unlink(fh->cache_path);
     }
+    if (fh->is_cache_backed && cfg->max_cache_bytes > 0) {
+        struct stat gst;
+        uint64_t end = (uint64_t)offset + (uint64_t)size;
+        if (fstat(fh->cache_fd, &gst) == 0 && end > (uint64_t)gst.st_size &&
+            reserve_cache_space(cfg, end - (uint64_t)gst.st_size, fh->cache_path, NULL) != 0) {
+            if (fh->cache_path) unlink(fh->cache_path);
+            int cr = convert_direct_to_remote(fh);
+            if (cr != 0) {
+                pthread_mutex_unlock(&fh->lock);
+                return cr;
+            }
+        }
+    }
     ssize_t res = pwrite(fh->cache_fd, buf, size, offset);
     // Save errno now: ensure_cache_space() clobbers it, and the checks below need the original
     // reason.
@@ -1070,7 +1206,7 @@ static void free_handle(struct fcache_file_handle* fh) {
     if (err != 0) return err;
 
     invalidate_streams(rel);
-    create_parent_dirs_at(AT_FDCWD, cpath);
+    create_cache_parent_dirs(cfg, cpath);
     create_parent_dirs_at(cfg->remote_dirfd, rel);
 
     mode &= ~effective_umask(cfg);
@@ -1079,19 +1215,23 @@ static void free_handle(struct fcache_file_handle* fh) {
     int rfd = openat(cfg->remote_dirfd, rel, open_flags, mode);
     if (rfd < 0) return -errno;
 
-    int cfd = open(cpath, open_flags, mode);
-    if (cfd < 0 && errno == ENOSPC) {
-        // Make room instead of silently going remote-only.
-        if (ensure_cache_space(cfg, 4096, NULL) == 0) {
-            cfd = open(cpath, open_flags, mode);
+    drop_cache_entry(cpath);
+    struct stat rst;
+    int remote_empty = (fstat(rfd, &rst) == 0 && S_ISREG(rst.st_mode) && rst.st_size == 0);
+    int cfd = -1;
+    if (remote_empty) {
+        int cache_flags = (open_flags | O_CREAT | O_TRUNC) & ~O_EXCL;
+        cfd = open(cpath, cache_flags, mode);
+        if (cfd < 0 && errno == ENOSPC) {
+            // Make room instead of silently going remote-only.
+            if (ensure_cache_space(cfg, 4096, NULL) == 0) {
+                cfd = open(cpath, cache_flags, mode);
+            }
         }
     }
     struct fcache_file_handle* fh;
     if (cfd >= 0) {
-        struct stat rst;
-        if (fstat(rfd, &rst) == 0) {
-            sync_cache_mtime(cfd, NULL, &rst.st_mtim);
-        }
+        sync_cache_mtime(cfd, NULL, &rst.st_mtim);
         fh = new_direct_handle(cfg, cfd, open_flags, rel, cpath, 1);
         if (!fh) {
             close(cfd);
@@ -1139,7 +1279,7 @@ static void free_handle(struct fcache_file_handle* fh) {
     err = build_rel_path(rel, sizeof(rel), path);
     if (err != 0) return err;
 
-    create_parent_dirs_at(AT_FDCWD, cpath);
+    create_cache_parent_dirs(cfg, cpath);
     create_parent_dirs_at(cfg->remote_dirfd, rel);
 
     mode &= ~effective_umask(cfg);
@@ -1170,13 +1310,18 @@ static void free_handle(struct fcache_file_handle* fh) {
 
     invalidate_streams(rel_from);
     invalidate_streams(rel_to);
-    create_parent_dirs_at(AT_FDCWD, cto);
+    create_cache_parent_dirs(cfg, cto);
     create_parent_dirs_at(cfg->remote_dirfd, rel_to);
 
-    rename(cfrom, cto);
+    int cache_moved = (rename(cfrom, cto) == 0);
+    if (!cache_moved) {
+        drop_cache_entry(cto);
+    }
     if (renameat(cfg->remote_dirfd, rel_from, cfg->remote_dirfd, rel_to) != 0) {
         int e = errno;
-        rename(cto, cfrom);
+        if (cache_moved) {
+            (void)rename(cto, cfrom);
+        }
         return -e;
     }
     return 0;
@@ -1272,8 +1417,65 @@ static void free_handle(struct fcache_file_handle* fh) {
     return 0;
 }
 
+[[nodiscard]] static int truncate_cache_fd(struct fcache_config* cfg, int fd, const char* cpath,
+                                           off_t size) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) return -errno;
+    uint64_t need = (size > st.st_size) ? (uint64_t)(size - st.st_size) : 0;
+    if (need > 0 && reserve_cache_space(cfg, need, cpath, NULL) != 0) return -ENOSPC;
+    if (ftruncate(fd, size) == 0) return 0;
+    if (errno != ENOSPC) return -errno;
+    if (ensure_cache_space(cfg, need, cpath) == 0 && ftruncate(fd, size) == 0) return 0;
+    return -ENOSPC;
+}
+
+[[nodiscard]] static int truncate_remote_path(struct fcache_config* cfg, const char* rel,
+                                              const char* cpath, off_t size) {
+    int tr = truncate_at(cfg->remote_dirfd, rel, size);
+    if (tr != -ENOENT) return tr;
+    struct stat cst;
+    mode_t m = 0644;
+    if (stat(cpath, &cst) == 0 && (cst.st_mode & 0777) != 0) {
+        m = cst.st_mode & 0777;
+    }
+    create_parent_dirs_at(cfg->remote_dirfd, rel);
+    int rfd = openat(cfg->remote_dirfd, rel, O_WRONLY | O_CREAT | O_CLOEXEC, m);
+    if (rfd < 0) return -errno;
+    int res = (ftruncate(rfd, size) != 0) ? -errno : 0;
+    close(rfd);
+    return res;
+}
+
+[[nodiscard]] static int truncate_handle(struct fcache_config* cfg, struct fcache_file_handle* fh,
+                                         const char* rel, const char* cpath, off_t size) {
+    pthread_mutex_lock(&fh->lock);
+    int res;
+    if (fh->is_cache_backed) {
+        res = truncate_cache_fd(cfg, fh->cache_fd, fh->cache_path, size);
+        if (res == 0) {
+            res = truncate_at(cfg->remote_dirfd, rel, size);
+        }
+        if (res == 0) {
+            struct stat rst;
+            if (fstatat(cfg->remote_dirfd, rel, &rst, 0) == 0) {
+                sync_cache_mtime(fh->cache_fd, NULL, &rst.st_mtim);
+            }
+        } else {
+            if (fh->cache_path) unlink(fh->cache_path);
+            res = convert_direct_to_remote(fh);
+            if (res == 0) {
+                res = (ftruncate(fh->cache_fd, size) != 0) ? -errno : 0;
+            }
+        }
+    } else {
+        res = (ftruncate(fh->cache_fd, size) != 0) ? -errno : 0;
+        (void)unlink(cpath);
+    }
+    pthread_mutex_unlock(&fh->lock);
+    return res;
+}
+
 [[nodiscard]] static int fcache_truncate(const char* path, off_t size, struct fuse_file_info* fi) {
-    (void)fi;
     struct fcache_config* cfg = get_config();
     char cpath[PATH_MAX], rel[PATH_MAX];
 
@@ -1283,43 +1485,34 @@ static void free_handle(struct fcache_file_handle* fh) {
     if (err != 0) return err;
 
     invalidate_streams(rel);
-    if (truncate(cpath, size) != 0) {
-        if (errno == ENOSPC) {
-            // Full cache: evict and retry, else drop the copy so remote stays authoritative.
-            struct stat st;
-            uint64_t need = (uint64_t)(size > 0 ? size : 0);
-            if (stat(cpath, &st) == 0 && (uint64_t)size > (uint64_t)st.st_size) {
-                need = (uint64_t)size - (uint64_t)st.st_size;
-            }
-            if (ensure_cache_space(cfg, need, cpath) != 0 || truncate(cpath, size) != 0) {
-                unlink(cpath);
-            }
-        }
-        /* missing cache copy is fine; remote is authoritative */
+    struct fcache_file_handle* fh = fi ? (struct fcache_file_handle*)(uintptr_t)fi->fh : NULL;
+    if (fh && !fh->is_streaming) {
+        return truncate_handle(cfg, fh, rel, cpath, size);
     }
-    int tr = truncate_at(cfg->remote_dirfd, rel, size);
-    if (tr == -ENOENT) {
-        // Remote copy missing: recreate so the pair stays coherent.
-        struct stat cst;
-        mode_t m = 0644;
-        if (stat(cpath, &cst) == 0 && (cst.st_mode & 0777) != 0) {
-            m = cst.st_mode & 0777;
+
+    int cfd = -1;
+    if (cache_matches_remote(cfg, cpath, rel)) {
+        cfd = open(cpath, O_WRONLY | O_CLOEXEC);
+        if (cfd >= 0 && truncate_cache_fd(cfg, cfd, cpath, size) != 0) {
+            close(cfd);
+            cfd = -1;
+            (void)unlink(cpath);
         }
-        create_parent_dirs_at(cfg->remote_dirfd, rel);
-        int rfd = openat(cfg->remote_dirfd, rel, O_WRONLY | O_CREAT | O_CLOEXEC, m);
-        if (rfd < 0) return -errno;
-        if (ftruncate(rfd, size) != 0) {
-            int fe = errno;
-            close(rfd);
-            return -fe;
+    }
+    int tr = truncate_remote_path(cfg, rel, cpath, size);
+    if (tr != 0) {
+        if (cfd >= 0) {
+            close(cfd);
+            (void)unlink(cpath);
         }
-        close(rfd);
-    } else if (tr != 0) {
         return tr;
     }
-    struct stat rst;
-    if (fstatat(cfg->remote_dirfd, rel, &rst, 0) == 0) {
-        sync_cache_mtime(-1, cpath, &rst.st_mtim);
+    if (cfd >= 0) {
+        struct stat rst;
+        if (fstatat(cfg->remote_dirfd, rel, &rst, 0) == 0) {
+            sync_cache_mtime(cfd, NULL, &rst.st_mtim);
+        }
+        close(cfd);
     }
     return 0;
 }
@@ -1335,11 +1528,12 @@ static void free_handle(struct fcache_file_handle* fh) {
     err = build_rel_path(rel, sizeof(rel), path);
     if (err != 0) return err;
 
+    int cache_valid = cache_matches_remote(cfg, cpath, rel);
     if (utimensat(cfg->remote_dirfd, rel, tv, AT_SYMLINK_NOFOLLOW) != 0) {
         return -errno;
     }
     struct stat rst;
-    if (fstatat(cfg->remote_dirfd, rel, &rst, AT_SYMLINK_NOFOLLOW) == 0) {
+    if (cache_valid && fstatat(cfg->remote_dirfd, rel, &rst, AT_SYMLINK_NOFOLLOW) == 0) {
         struct timespec exact[2] = {rst.st_atim, rst.st_mtim};
         (void)utimensat(AT_FDCWD, cpath, exact, AT_SYMLINK_NOFOLLOW);
     }
@@ -1419,6 +1613,7 @@ static struct fuse* g_fuse;
 static struct fuse_session* g_session;
 static pthread_t g_sigthread;
 static volatile sig_atomic_t g_unmounted;
+static pthread_mutex_t g_teardown_mutex = PTHREAD_MUTEX_INITIALIZER;
 static char g_mountpoint[PATH_MAX];
 static time_t g_start_time;
 static time_t g_first_sig;
@@ -1447,23 +1642,29 @@ static void* signal_thread(void* arg) {
         if (g_first_sig == 0) {
             g_first_sig = now;
             phase_log("signal received, unmounting...");
+            pthread_mutex_lock(&g_teardown_mutex);
             if (g_session) {
                 fuse_session_exit(g_session);
             }
-            if (g_fuse) {
+            if (g_fuse && !g_unmounted) {
                 // Plain umount first: under proot, libfuse's MNT_FORCE can fail while plain umount
                 // succeeds.
                 umount2(g_mountpoint, 0);
                 fuse_unmount(g_fuse);
                 g_unmounted = 1;
             }
+            pthread_mutex_unlock(&g_teardown_mutex);
         } else if (now - g_first_sig >= FCACHE_SIG_GRACE_SECONDS) {
             phase_log(
                 "still exiting, force quitting "
                 "(stale mount may need fusermount -u)");
             _exit(128 + sig);
-        } else if (g_session) {
-            fuse_session_exit(g_session);
+        } else {
+            pthread_mutex_lock(&g_teardown_mutex);
+            if (g_session) {
+                fuse_session_exit(g_session);
+            }
+            pthread_mutex_unlock(&g_teardown_mutex);
         }
     }
     return NULL;
@@ -1558,6 +1759,23 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    {
+        int tn = snprintf(cfg.tmp_dir, sizeof(cfg.tmp_dir), "%s/%s", cfg.cache_dir, FCACHE_TMP_DIR);
+        if (tn < 0 || (size_t)tn >= sizeof(cfg.tmp_dir)) {
+            fprintf(stderr, "fcache: cache_dir path too long\n");
+            return 1;
+        }
+        struct stat tst;
+        if (lstat(cfg.tmp_dir, &tst) == 0 && !S_ISDIR(tst.st_mode)) {
+            (void)unlink(cfg.tmp_dir);
+        }
+        if (mkdir(cfg.tmp_dir, 0700) != 0 && errno != EEXIST) {
+            perror("mkdir cache tmp dir");
+            return 1;
+        }
+        sweep_tmp_dir(&cfg);
+    }
+
     // Pin remote_dir before mounting so in-place mounts (remote_dir == mountpoint) stay anchored
     // below the FUSE mount.
     cfg.remote_dirfd = open(cfg.remote_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -1591,6 +1809,15 @@ int main(int argc, char* argv[]) {
     }
     if (g_mount_opts.allow_other) {
         fuse_argv[fuse_argc++] = "-oallow_other";
+    }
+    if (g_mount_opts.allow_other && !g_mount_opts.no_default_permissions) {
+        g_mount_opts.default_permissions = 1;
+    }
+    if (g_mount_opts.default_permissions && g_mount_opts.no_default_permissions) {
+        fprintf(stderr, "fcache: default_permissions and no_default_permissions conflict\n");
+        free(subtype_opt);
+        close(cfg.remote_dirfd);
+        return 1;
     }
     if (g_mount_opts.default_permissions) {
         fuse_argv[fuse_argc++] = "-odefault_permissions";
@@ -1688,9 +1915,14 @@ int main(int argc, char* argv[]) {
         phase_log(msg);
     }
     // A second unmount would only print libfuse's EINVAL noise.
+    pthread_mutex_lock(&g_teardown_mutex);
     if (!g_unmounted) {
         fuse_unmount(fh_fuse);
+        g_unmounted = 1;
     }
+    g_session = NULL;
+    g_fuse = NULL;
+    pthread_mutex_unlock(&g_teardown_mutex);
     phase_log("unmounted, cleaning up");
     fuse_destroy(fh_fuse);
     close(cfg.remote_dirfd);
