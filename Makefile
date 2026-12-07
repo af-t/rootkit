@@ -7,9 +7,16 @@ LDFLAGS ?=
 LDLIBS  ?= -lpthread
 PREFIX  ?= /usr/local
 
-FUSE3_CFLAGS := $(shell pkg-config --cflags fuse3 2>/dev/null)
-FUSE3_LIBS   := $(shell pkg-config --libs fuse3 2>/dev/null)
-HAVE_FUSE3   := $(shell pkg-config --exists fuse3 2>/dev/null && echo 1 || echo 0)
+PKG_CONFIG ?= pkg-config
+HAVE_FUSE3 := $(shell $(PKG_CONFIG) --exists fuse3 2>/dev/null && echo 1 || echo 0)
+ifeq ($(HAVE_FUSE3),1)
+FUSE3_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags fuse3)
+FUSE3_LIBS   ?= $(shell $(PKG_CONFIG) --libs fuse3)
+else
+FUSE3_CFLAGS ?= -D_FILE_OFFSET_BITS=64
+FUSE3_LIBS   ?= -lfuse3
+HAVE_FUSE3 := $(shell printf '\043include <fuse3/fuse.h>\n' | $(CC) $(CPPFLAGS) $(FUSE3_CFLAGS) -DFUSE_USE_VERSION=35 -E -x c - >/dev/null 2>&1 && echo 1 || echo 0)
+endif
 
 # Profile-guided optimization:
 #   make PGO=generate [PROFDIR=...]
@@ -91,6 +98,9 @@ $(DIST_DIR)/connect: src/connect.c $(LIB) $(HDR) | $(DIST_DIR)
 fcache: $(DIST_DIR)/fcache
 
 $(DIST_DIR)/fcache: src/fcache.c | $(DIST_DIR)
+ifneq ($(HAVE_FUSE3),1)
+	$(error fcache needs libfuse3 headers (fuse3/fuse.h); install them or set FUSE3_CFLAGS/FUSE3_LIBS)
+endif
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(FUSE3_CFLAGS) $(LDFLAGS) -o $@ src/fcache.c $(LDLIBS) $(FUSE3_LIBS)
 
 $(DEPS_DIR)/%.o: src/lib/%.c $(HDR) | $(DEPS_DIR)
