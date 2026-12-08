@@ -52,6 +52,7 @@ struct fcache_config {
 struct fcache_file_handle {
     int cache_fd;
     int remote_fd;
+    int mirror_fd;
     int open_flags;
     off_t file_size;
     struct stat src_stat;
@@ -824,6 +825,7 @@ static void drop_cache_entry(const char* cpath) {
     fh->cfg = cfg;
     fh->cache_fd = fd;
     fh->remote_fd = -1;
+    fh->mirror_fd = -1;
     fh->open_flags = flags & ~O_APPEND;
     fh->caching_done = 1;
     fh->is_streaming = 0;
@@ -977,6 +979,7 @@ static void free_handle(struct fcache_file_handle* fh) {
                 if (fh) {
                     fh->remote_fd = remote_fd;
                     fh->cache_fd = -1;
+                    fh->mirror_fd = -1;
                     fh->open_flags = open_flags;
                     fh->file_size = st.st_size;
                     fh->src_stat = st;
@@ -1051,6 +1054,9 @@ static void free_handle(struct fcache_file_handle* fh) {
         close(fd);
         return -ENOMEM;
     }
+    if (is_cached && accmode != O_RDONLY) {
+        fh->mirror_fd = openat(cfg->remote_dirfd, rel, O_WRONLY | O_CLOEXEC);
+    }
     fi->fh = (uintptr_t)fh;
     return 0;
 }
@@ -1080,10 +1086,11 @@ static void free_handle(struct fcache_file_handle* fh) {
 }
 // Mirror to remote (recreate if missing); failure fails the user write, never goes silent. Returns
 // -errno.
-[[nodiscard]] static int mirror_to_remote(struct fcache_config* cfg, mode_t cmode, const char* rel,
-                                          const char* buf, size_t len, off_t offset,
-                                          struct timespec* out_mtime, int* out_has_mtime) {
-    int rfd = openat(cfg->remote_dirfd, rel, O_WRONLY | O_CLOEXEC);
+[[nodiscard]] static int mirror_to_remote(struct fcache_config* cfg, int mirror_fd, mode_t cmode,
+                                          const char* rel, const char* buf, size_t len,
+                                          off_t offset, struct timespec* out_mtime,
+                                          int* out_has_mtime) {
+    int rfd = (mirror_fd >= 0) ? mirror_fd : openat(cfg->remote_dirfd, rel, O_WRONLY | O_CLOEXEC);
     if (rfd < 0 && errno == ENOENT) {
         mode_t m = (cmode & 0777) != 0 ? (cmode & 0777) : 0644;
         create_parent_dirs_at(cfg->remote_dirfd, rel);
@@ -1099,7 +1106,7 @@ static void free_handle(struct fcache_file_handle* fh) {
             *out_has_mtime = 1;
         }
     }
-    close(rfd);
+    if (rfd != mirror_fd) close(rfd);
     if (w < 0) return -e;
     if ((size_t)w != len) return -EIO;
     return 0;
@@ -1157,6 +1164,7 @@ static void free_handle(struct fcache_file_handle* fh) {
     }
     int backed = fh->is_cache_backed;
     int cfd = fh->cache_fd;
+    int mfd = fh->mirror_fd;
     mode_t cmode = 0;
     if (backed && cfd >= 0) {
         // Mirror runs unlocked; capture the mode now, never touch the fd there.
@@ -1170,8 +1178,8 @@ static void free_handle(struct fcache_file_handle* fh) {
         if (build_rel_path(rel, sizeof(rel), path) == 0) {
             struct timespec rmtime = {0};
             int has_mtime = 0;
-            int mr =
-                mirror_to_remote(cfg, cmode, rel, buf, (size_t)res, offset, &rmtime, &has_mtime);
+            int mr = mirror_to_remote(cfg, mfd, cmode, rel, buf, (size_t)res, offset, &rmtime,
+                                      &has_mtime);
             if (mr != 0) {
                 // Report the mirror failure (never silent); drop the diverged copy, convert
                 // best-effort.
@@ -1238,7 +1246,11 @@ static void free_handle(struct fcache_file_handle* fh) {
             close(rfd);
             return -ENOMEM;
         }
-        close(rfd);
+        if ((open_flags & O_ACCMODE) != O_RDONLY) {
+            fh->mirror_fd = rfd;
+        } else {
+            close(rfd);
+        }
     } else {
         fh = new_direct_handle(cfg, rfd, open_flags, rel, cpath, 0);
         if (!fh) {
@@ -1385,13 +1397,16 @@ static void free_handle(struct fcache_file_handle* fh) {
     }
 
     if (backed) {
-        char rel[PATH_MAX];
-        int err = build_rel_path(rel, sizeof(rel), path);
-        if (err != 0) return err;
-        int rfd = openat(cfg->remote_dirfd, rel, O_RDONLY | O_CLOEXEC);
-        if (rfd < 0) return -errno;
+        int rfd = fh->mirror_fd;
+        if (rfd < 0) {
+            char rel[PATH_MAX];
+            int err = build_rel_path(rel, sizeof(rel), path);
+            if (err != 0) return err;
+            rfd = openat(cfg->remote_dirfd, rel, O_RDONLY | O_CLOEXEC);
+            if (rfd < 0) return -errno;
+        }
         int rres = ((isdatasync ? fdatasync(rfd) : fsync(rfd)) != 0) ? -errno : 0;
-        close(rfd);
+        if (rfd != fh->mirror_fd) close(rfd);
         if (rres != 0 && rres != -EINVAL && rres != -EROFS) {
             return rres;
         }
@@ -1412,6 +1427,7 @@ static void free_handle(struct fcache_file_handle* fh) {
         pthread_mutex_unlock(&fh->lock);
     } else {
         if (fh->cache_fd >= 0) close(fh->cache_fd);
+        if (fh->mirror_fd >= 0) close(fh->mirror_fd);
         free_handle(fh);
     }
     return 0;
@@ -1453,11 +1469,15 @@ static void free_handle(struct fcache_file_handle* fh) {
     if (fh->is_cache_backed) {
         res = truncate_cache_fd(cfg, fh->cache_fd, fh->cache_path, size);
         if (res == 0) {
-            res = truncate_at(cfg->remote_dirfd, rel, size);
+            res = (fh->mirror_fd >= 0)
+                      ? ((ftruncate(fh->mirror_fd, size) != 0) ? -errno : 0)
+                      : truncate_at(cfg->remote_dirfd, rel, size);
         }
         if (res == 0) {
             struct stat rst;
-            if (fstatat(cfg->remote_dirfd, rel, &rst, 0) == 0) {
+            int sr = (fh->mirror_fd >= 0) ? fstat(fh->mirror_fd, &rst)
+                                          : fstatat(cfg->remote_dirfd, rel, &rst, 0);
+            if (sr == 0) {
                 sync_cache_mtime(fh->cache_fd, NULL, &rst.st_mtim);
             }
         } else {
