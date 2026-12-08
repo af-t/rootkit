@@ -73,7 +73,8 @@ struct fcache_file_handle {
     _Atomic int invalidated;
     _Atomic int abort_copy;
     _Atomic int fully_copied;
-    atomic_llong copied;
+    atomic_uchar* blocks;
+    size_t nblocks;
     atomic_llong read_end;
     struct fcache_file_handle* stream_prev;
     struct fcache_file_handle* stream_next;
@@ -97,6 +98,7 @@ static unsigned g_pool_threads;
 #define FCACHE_MAX_WORKERS 64
 #define FCACHE_DEFAULT_PREFETCH_MAX ((uint64_t)8 * 1024 * 1024)
 #define FCACHE_JOBS_PER_WORKER 4
+#define FCACHE_BLOCK ((off_t)64 * 1024)
 
 #define FCACHE_TMP_DIR ".fcache-tmp"
 
@@ -643,6 +645,7 @@ static void stream_finalize(struct fcache_file_handle* fh) {
         close(rfd);
     }
     pthread_mutex_destroy(&fh->lock);
+    free(fh->blocks);
     free(fh->rel_path);
     free(fh->cache_path);
     free(fh);
@@ -657,31 +660,71 @@ static void stream_drop_ref(struct fcache_file_handle* fh) {
     }
 }
 
-static void stream_copy(struct fcache_file_handle* fh, char* buf, size_t bufsize) {
-    ssize_t bytes_read = -1;
-    off_t offset = 0;
-    int cfd = fh->cache_fd;
+[[nodiscard]] static size_t block_len(const struct fcache_file_handle* fh, size_t b) {
+    off_t start = (off_t)b * FCACHE_BLOCK;
+    off_t left = fh->file_size - start;
+    return (size_t)(left < FCACHE_BLOCK ? left : FCACHE_BLOCK);
+}
 
-    while (!fh->abort_copy && !fh->invalidated &&
-           (bytes_read = pread(fh->remote_fd, buf, bufsize, offset)) > 0) {
-        ssize_t w = pwrite(cfd, buf, (size_t)bytes_read, offset);
-        if (w < 0 && errno == ENOSPC) {
-            // Filled mid-copy by a racer: evict, retry once, else stay uncached (reads already
-            // came from remote).
-            uint64_t remain = (fh->file_size > offset) ? (uint64_t)(fh->file_size - offset)
-                                                       : (uint64_t)bytes_read;
-            if (ensure_cache_space(fh->cfg, remain, NULL) == 0) {
-                w = pwrite(cfd, buf, (size_t)bytes_read, offset);
-            }
+[[nodiscard]] static int fill_block(struct fcache_file_handle* fh, size_t b, const char* data) {
+    size_t len = block_len(fh, b);
+    off_t off = (off_t)b * FCACHE_BLOCK;
+    ssize_t w = pwrite(fh->cache_fd, data, len, off);
+    if (w < 0 && errno == ENOSPC) {
+        // Filled mid-copy by a racer: evict, retry once, else stay uncached (reads already
+        // came from remote).
+        uint64_t remain = (uint64_t)(fh->file_size - off);
+        if (ensure_cache_space(fh->cfg, remain, NULL) == 0) {
+            w = pwrite(fh->cache_fd, data, len, off);
         }
-        if (w < 0 || (size_t)w != (size_t)bytes_read) {
-            bytes_read = -1;
+    }
+    if (w < 0 || (size_t)w != len) return -1;
+    atomic_store(&fh->blocks[b], 1);
+    return 0;
+}
+
+[[nodiscard]] static int range_filled(const struct fcache_file_handle* fh, off_t offset,
+                                      size_t size) {
+    if (fh->fully_copied) return 1;
+    if (offset < 0 || offset >= fh->file_size || size == 0) return 0;
+    off_t end = offset + (off_t)size;
+    if (end > fh->file_size) end = fh->file_size;
+    for (size_t b = (size_t)(offset / FCACHE_BLOCK); (off_t)b * FCACHE_BLOCK < end; b++) {
+        if (!atomic_load(&fh->blocks[b])) return 0;
+    }
+    return 1;
+}
+
+static void fill_from_read(struct fcache_file_handle* fh, const char* buf, off_t offset,
+                           size_t len) {
+    if (fh->fully_copied || fh->abort_copy || fh->invalidated || offset < 0) return;
+    off_t end = offset + (off_t)len;
+    for (size_t b = (size_t)((offset + FCACHE_BLOCK - 1) / FCACHE_BLOCK); b < fh->nblocks; b++) {
+        off_t start = (off_t)b * FCACHE_BLOCK;
+        if (start + (off_t)block_len(fh, b) > end) break;
+        if (!atomic_load(&fh->blocks[b])) {
+            (void)fill_block(fh, b, buf + (start - offset));
+        }
+    }
+}
+
+static void stream_copy(struct fcache_file_handle* fh, char* buf, size_t bufsize) {
+    (void)bufsize;
+    int ok = 1;
+    for (size_t b = 0; b < fh->nblocks; b++) {
+        if (fh->abort_copy || fh->invalidated) {
+            ok = 0;
             break;
         }
-        offset += bytes_read;
-        atomic_store(&fh->copied, (long long)offset);
+        if (atomic_load(&fh->blocks[b])) continue;
+        size_t len = block_len(fh, b);
+        ssize_t r = pread(fh->remote_fd, buf, len, (off_t)b * FCACHE_BLOCK);
+        if (r != (ssize_t)len || fill_block(fh, b, buf) != 0) {
+            ok = 0;
+            break;
+        }
     }
-    int complete = (bytes_read == 0 && !fh->abort_copy && !fh->invalidated);
+    int complete = ok && !fh->abort_copy && !fh->invalidated;
     if (complete) {
         fh->fully_copied = 1;
     }
@@ -695,7 +738,7 @@ static void stream_copy(struct fcache_file_handle* fh, char* buf, size_t bufsize
 
 [[nodiscard]] static void* pool_worker(void* arg) {
     (void)arg;
-    size_t bufsize = 128 * 1024;
+    size_t bufsize = (size_t)FCACHE_BLOCK;
     char* buf = malloc(bufsize);
     if (!buf) {
         return NULL;
@@ -857,6 +900,11 @@ static void drop_cache_entry(const char* cpath) {
     if (need > cache_capacity(cfg)) {
         return -ENOSPC;
     }
+    fh->nblocks = (size_t)((fh->file_size + FCACHE_BLOCK - 1) / FCACHE_BLOCK);
+    fh->blocks = calloc(fh->nblocks > 0 ? fh->nblocks : 1, sizeof(*fh->blocks));
+    if (!fh->blocks) {
+        return -ENOMEM;
+    }
     if (!pool_try_reserve()) {
         return -EBUSY;
     }
@@ -904,7 +952,6 @@ static void drop_cache_entry(const char* cpath) {
     fh->refs = 2;
     fh->is_streaming = 1;
     pthread_mutex_unlock(&fh->lock);
-    atomic_store(&fh->copied, 0);
     atomic_store(&fh->read_end, 0);
     fh->abort_copy = 0;
     fh->fully_copied = 0;
@@ -1090,6 +1137,7 @@ static void free_handle(struct fcache_file_handle* fh) {
                         }
                         pthread_mutex_destroy(&fh->lock);
                     }
+                    free(fh->blocks);
                     free(fh->rel_path);
                     free(fh->cache_path);
                     free(fh);
@@ -1164,12 +1212,12 @@ static void free_handle(struct fcache_file_handle* fh) {
     if (fh->is_streaming) {
         if (fh->remote_fd < 0) return -EBADF;
         ssize_t res = -1;
-        if (offset >= 0 && !fh->invalidated &&
-            (fh->fully_copied || (uint64_t)offset + size <= (uint64_t)atomic_load(&fh->copied))) {
+        if (!fh->invalidated && range_filled(fh, offset, size)) {
             res = pread(fh->cache_fd, buf, size, offset);
         }
         if (res < 0) {
             res = pread(fh->remote_fd, buf, size, offset);
+            if (res > 0) fill_from_read(fh, buf, offset, (size_t)res);
         }
         if (res < 0) return -errno;
         long long end = (long long)offset + res;
