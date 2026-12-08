@@ -545,12 +545,14 @@ static int cmp_atime(const void* a, const void* b) {
     int enough = (fs_free >= need) &&
                  (cfg->max_cache_bytes == 0 || use + excl + need <= cfg->max_cache_bytes);
     if (!enough && n > 0) {
+        uint64_t target = cfg->max_cache_bytes - cfg->max_cache_bytes / 10;
+        int reached = 0;
         qsort(list, n, sizeof(*list), cmp_atime);
         size_t cdlen = strlen(cfg->cache_dir);
         // Pass 0 drops unreachable files (remote gone), pass 1 LRU over mirrored; blanked entries
         // skipped.
-        for (int pass = 0; pass < 2 && !enough; pass++) {
-            for (size_t i = 0; i < n && !enough; i++) {
+        for (int pass = 0; pass < 2 && !reached; pass++) {
+            for (size_t i = 0; i < n && !reached; i++) {
                 if (list[i].path[0] == '\0') continue;
                 if (strncmp(list[i].path, cfg->cache_dir, cdlen) != 0) {
                     continue;
@@ -567,15 +569,17 @@ static int cmp_atime(const void* a, const void* b) {
                     if (fs_free != UINT64_MAX) fs_free += list[i].size;
                     list[i].path[0] = '\0';
                 }
-                enough = (fs_free >= need) &&
-                         (cfg->max_cache_bytes == 0 || use + excl + need <= cfg->max_cache_bytes);
+                reached = (fs_free >= need) &&
+                          (cfg->max_cache_bytes == 0 || use + excl + need <= target);
             }
         }
+        enough = (fs_free >= need) &&
+                 (cfg->max_cache_bytes == 0 || use + excl + need <= cfg->max_cache_bytes);
     }
 
     free(list);
-    if (enough && cfg->max_cache_bytes > 0) {
-        g_cache_est = use + excl + need;
+    if (cfg->max_cache_bytes > 0) {
+        g_cache_est = use + excl + (enough ? need : 0);
     }
     pthread_mutex_unlock(&g_evict_mutex);
     return enough ? 0 : -ENOSPC;
@@ -1973,6 +1977,9 @@ int main(int argc, char* argv[]) {
 
     cfg.mount_opts = g_mount_opts;
     cfg.max_cache_bytes = g_max_cache_bytes;
+    if (cfg.max_cache_bytes > 0) {
+        (void)ensure_cache_space(&cfg, 0, NULL);
+    }
 
     // Daemon must not strip bits; create/mkdir/mknod apply the umask explicitly.
     umask(0);
