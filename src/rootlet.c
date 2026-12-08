@@ -18,6 +18,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -38,6 +39,7 @@ struct bind {
     const char* host;
     const char* guest;
     int is_image;
+    int fd;
 };
 
 static char distro_path[PATH_MAX];
@@ -69,7 +71,10 @@ static size_t loop_count;
    tree, a second run already aborts on them. */
 static const char* locked_paths[MAX_LOOPS + 1];
 static int lock_fds[MAX_LOOPS + 1];
+static dev_t lock_devs[MAX_LOOPS + 1];
+static ino_t lock_inos[MAX_LOOPS + 1];
 static size_t lock_count;
+static int root_img_fd = -1;
 static int ns_enabled;
 static int debug_enabled;
 static int rootfs_mounted;
@@ -165,14 +170,41 @@ static int open_loop_node(int number, char* node, size_t node_size) {
     return -1;
 }
 
-/* Attaches "img_path" to a free loop device: the node path goes into
-   "node" and the loop fd is returned, or -1 on failure after reporting
-   it. The caller decides whether that is fatal (the root) or a warning
-   (an extra -b). */
-static int attach_image(const char* img_path, char* node, size_t node_size) {
+/* Attaches the open image "img" ("img_path" names it) to a free loop
+   device: the node path goes into "node" and the loop fd is returned, or -1
+   on failure after reporting it. The caller decides whether that is fatal
+   (the root) or a warning (an extra -b). */
+static unsigned backing_block_size(int img) {
+    static const char* const rel[] = {"queue/logical_block_size", "../queue/logical_block_size"};
+    char path[96];
+    struct stat st;
+    size_t i;
+
+    if (fstat(img, &st) != 0) return 0;
+
+    for (i = 0; i < sizeof(rel) / sizeof(rel[0]); i++) {
+        unsigned size;
+        FILE* fp;
+        int ok;
+
+        snprintf(path, sizeof(path), "/sys/dev/block/%u:%u/%s", major(st.st_dev), minor(st.st_dev),
+                 rel[i]);
+        fp = fopen(path, "re");
+        if (!fp) continue;
+        ok = fscanf(fp, "%u", &size) == 1;
+        fclose(fp);
+        if (ok) return size;
+    }
+
+    return 0;
+}
+
+static int attach_image(int img, const char* img_path, char* node, size_t node_size,
+                        int* read_only) {
+    struct loop_config config;
     struct loop_info64 info;
     size_t name_len;
-    int ctl, img, fd = -1, attempt;
+    int ctl, fd = -1, attempt;
 
     ctl = open("/dev/loop-control", O_RDWR | O_CLOEXEC);
     if (ctl < 0) {
@@ -180,12 +212,15 @@ static int attach_image(const char* img_path, char* node, size_t node_size) {
         return -1;
     }
 
-    img = open(img_path, O_RDWR | O_CLOEXEC);
-    if (img < 0) {
-        fprintf(stderr, "%s: %s\n", img_path, strerror(errno));
-        close(ctl);
-        return -1;
-    }
+    memset(&config, 0, sizeof(config));
+    config.fd = (__u32)img;
+    config.block_size = backing_block_size(img);
+    config.info.lo_flags = LO_FLAGS_AUTOCLEAR | LO_FLAGS_DIRECT_IO;
+    if ((fcntl(img, F_GETFL) & O_ACCMODE) == O_RDONLY) config.info.lo_flags |= LO_FLAGS_READ_ONLY;
+    name_len = strlen(img_path);
+    if (name_len >= sizeof(config.info.lo_file_name))
+        name_len = sizeof(config.info.lo_file_name) - 1;
+    memcpy(config.info.lo_file_name, img_path, name_len);
 
     /* GET_FREE only reserves a number; a racing attach can take it first. */
     for (attempt = 0; attempt < 16 && fd < 0; attempt++) {
@@ -205,11 +240,11 @@ static int attach_image(const char* img_path, char* node, size_t node_size) {
             break;
         }
 
-        if (ioctl(fd, LOOP_SET_FD, img) == 0) break;
+        if (ioctl(fd, LOOP_CONFIGURE, &config) == 0) break;
 
-        dbg("LOOP_SET_FD %s: %s", node, strerror(errno));
+        dbg("LOOP_CONFIGURE %s: %s", node, strerror(errno));
         if (errno != EBUSY) {
-            fprintf(stderr, "LOOP_SET_FD: %s\n", strerror(errno));
+            fprintf(stderr, "LOOP_CONFIGURE: %s\n", strerror(errno));
             close(fd);
             fd = -1;
             break;
@@ -219,7 +254,6 @@ static int attach_image(const char* img_path, char* node, size_t node_size) {
         fd = -1;
     }
 
-    close(img);
     close(ctl);
 
     if (fd < 0) {
@@ -227,15 +261,14 @@ static int attach_image(const char* img_path, char* node, size_t node_size) {
         return -1;
     }
 
-    dbg("attached %s -> %s", node, img_path);
-
-    /* Cosmetic: makes `losetup -l` show the backing file, truncated to fit. */
-    memset(&info, 0, sizeof(info));
-    info.lo_flags = LO_FLAGS_AUTOCLEAR;
-    name_len = strlen(img_path);
-    if (name_len >= sizeof(info.lo_file_name)) name_len = sizeof(info.lo_file_name) - 1;
-    memcpy(info.lo_file_name, img_path, name_len);
-    ioctl(fd, LOOP_SET_STATUS64, &info);
+    *read_only = (config.info.lo_flags & LO_FLAGS_READ_ONLY) != 0;
+    if (ioctl(fd, LOOP_GET_STATUS64, &info) == 0) {
+        *read_only = (info.lo_flags & LO_FLAGS_READ_ONLY) != 0;
+        dbg("attached %s -> %s, block size %u, direct I/O %s%s", node, img_path, config.block_size,
+            (info.lo_flags & LO_FLAGS_DIRECT_IO) ? "on" : "off", *read_only ? ", read-only" : "");
+    } else {
+        dbg("attached %s -> %s", node, img_path);
+    }
 
     return fd;
 }
@@ -267,8 +300,9 @@ static void loop_detach_all(void) {
 
 /* 1 when mounted, 0 when the type simply does not match, -1 on a hard
    failure (already reported). */
-static int try_mount_type(const char* node, const char* target, const char* type) {
-    if (mount(node, target, type, 0, NULL) == 0) {
+static int try_mount_type(const char* node, const char* target, const char* type,
+                          unsigned long flags) {
+    if (mount(node, target, type, flags, NULL) == 0) {
         dbg("mounted %s on %s as %s", node, target, type);
         return 1;
     }
@@ -286,7 +320,7 @@ static int try_mount_type(const char* node, const char* target, const char* type
 
 /* mount(2) has no type autodetection, so replay what mount(8) would probe.
    Returns 0 on success, -1 on failure (already reported). */
-static int mount_image_at(const char* node, const char* target) {
+static int mount_image_at(const char* node, const char* target, unsigned long flags) {
     static const char* const preferred[] = {"ext4", "ext3", "ext2", "f2fs", "erofs", "squashfs"};
     char line[128];
     size_t i;
@@ -294,7 +328,7 @@ static int mount_image_at(const char* node, const char* target) {
     FILE* fp;
 
     for (i = 0; i < sizeof(preferred) / sizeof(preferred[0]); i++) {
-        r = try_mount_type(node, target, preferred[i]);
+        r = try_mount_type(node, target, preferred[i], flags);
         if (r != 0) return r > 0 ? 0 : -1;
     }
 
@@ -315,7 +349,7 @@ static int mount_image_at(const char* node, const char* target) {
                 if (strcmp(type, preferred[i]) == 0) break;
             if (i < sizeof(preferred) / sizeof(preferred[0])) continue;
 
-            r = try_mount_type(node, target, type);
+            r = try_mount_type(node, target, type, flags);
             if (r != 0) {
                 fclose(fp);
                 return r > 0 ? 0 : -1;
@@ -407,33 +441,44 @@ static int mount_one_bind(const struct bind* b) {
 
     {
         char node[32];
-        int fd = attach_image(b->host, node, sizeof(node));
+        int read_only;
+        int fd = attach_image(b->fd, b->host, node, sizeof(node), &read_only);
 
         if (fd < 0) return -1;
         track_loop(fd, node);
-        return mount_image_at(node, target);
+        return mount_image_at(node, target, read_only ? MS_RDONLY : 0);
     }
 }
 
 /* Serialize runs sharing an image: mounting the same read-write image twice
    corrupts it. The lock rides on the open file description, so it releases
    even if this process crashes, and O_CLOEXEC keeps it out of the session.
-   The same path locked twice by one run (e.g. -i plus an identical -b) is
-   locked once. */
-static void lock_image_file(const char* path) {
+   Returns the open image, which is what gets attached. */
+static int lock_image_file(const char* path) {
+    struct stat st;
     size_t i;
     int fd;
-
-    for (i = 0; i < lock_count; i++)
-        if (strcmp(locked_paths[i], path) == 0) return;
 
     if (lock_count >= sizeof(lock_fds) / sizeof(lock_fds[0])) {
         fprintf(stderr, "too many locked files\n");
         exit(1);
     }
 
-    fd = open(path, O_RDONLY | O_CLOEXEC);
+    fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0 && (errno == EROFS || errno == EACCES || errno == EPERM || errno == ETXTBSY)) {
+        dbg("open %s read-write: %s, trying read-only", path, strerror(errno));
+        fd = open(path, O_RDONLY | O_CLOEXEC);
+    }
     if (fd < 0) die(path);
+    if (fstat(fd, &st) != 0) die(path);
+
+    for (i = 0; i < lock_count; i++) {
+        if (lock_devs[i] == st.st_dev && lock_inos[i] == st.st_ino) {
+            fprintf(stderr, "%s: same image as %s, it can be mounted only once\n", path,
+                    locked_paths[i]);
+            exit(1);
+        }
+    }
 
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
         if (errno == EWOULDBLOCK)
@@ -445,8 +490,11 @@ static void lock_image_file(const char* path) {
 
     locked_paths[lock_count] = path;
     lock_fds[lock_count] = fd;
+    lock_devs[lock_count] = st.st_dev;
+    lock_inos[lock_count] = st.st_ino;
     lock_count++;
     dbg("locked %s", path);
+    return fd;
 }
 
 /* mountinfo escapes space, tab, newline and backslash as octal. */
@@ -506,7 +554,7 @@ static int tree_has_mounts(void) {
 static void do_mount(void) {
     size_t i;
     char node[32];
-    int fd;
+    int fd, read_only;
 
     if (mkdir_p(chroot_path, &chroot_created) != 0) die(chroot_path);
 
@@ -516,10 +564,10 @@ static void do_mount(void) {
        setup is fatal, with the reason already reported above. Loop
        tracking comes first so the teardown still detaches the device. */
     if (distro_path[0] != '\0' && !image_is_dir) {
-        fd = attach_image(distro_path, node, sizeof(node));
+        fd = attach_image(root_img_fd, distro_path, node, sizeof(node), &read_only);
         if (fd < 0) exit(1);
         track_loop(fd, node);
-        if (mount_image_at(node, chroot_path) != 0) exit(1);
+        if (mount_image_at(node, chroot_path, read_only ? MS_RDONLY : 0) != 0) exit(1);
         rootfs_mounted = 1;
     }
 
@@ -533,6 +581,14 @@ static void do_mount(void) {
         }
         /* Like an image mount, the bind at the root itself is not covered by
            the straggler sweep under it, so the teardown must drop it too. */
+        rootfs_mounted = 1;
+    }
+
+    if (distro_path[0] == '\0') {
+        if (mount(chroot_path, chroot_path, NULL, MS_BIND, NULL) != 0) {
+            fprintf(stderr, "bind %s onto itself: %s\n", chroot_path, strerror(errno));
+            exit(1);
+        }
         rootfs_mounted = 1;
     }
 
@@ -1307,9 +1363,9 @@ int main(int argc, char** argv) {
 
     /* Every image this run mounts is locked before anything else, so a
        second run fails instead of mounting the same image twice. */
-    if (image && !image_is_dir) lock_image_file(distro_path);
+    if (image && !image_is_dir) root_img_fd = lock_image_file(distro_path);
     for (i = 0; i < bind_count; i++)
-        if (binds[i].is_image) lock_image_file(binds[i].host);
+        if (binds[i].is_image) binds[i].fd = lock_image_file(binds[i].host);
 
     if (atexit(cleanup) != 0) {
         fprintf(stderr, "cannot register the teardown\n");

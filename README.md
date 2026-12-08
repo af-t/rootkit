@@ -105,7 +105,12 @@ root image that fails to attach or mount aborts the run.
 
 Locking: an image-backed root flocks the image file, so a second run
 fails instead of mounting the same image twice. Nothing else needs a
-lock file.
+lock file. One run also refuses the same image file given twice (`-i`
+plus `-b`, or two `-b`, under any path).
+
+Images are attached with direct I/O at the backing device's block size
+(kernel 5.8+ required). An image that cannot be opened read-write (e.g.
+on read-only storage) is attached and mounted read-only.
 
 ## Requirements
 
