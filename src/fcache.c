@@ -16,6 +16,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -37,6 +38,8 @@ struct fcache_mount_opts {
     int uid_set;
     int gid_set;
     int umask_set;
+    unsigned workers;
+    uint64_t prefetch_max;
 };
 
 struct fcache_config {
@@ -61,16 +64,20 @@ struct fcache_file_handle {
     char* cache_path;
     char tmp_path[PATH_MAX];
     pthread_mutex_t lock;
-    pthread_cond_t cond;
-    int caching_done;
+    int copy_done;
     int complete;
     int release_called;
+    int refs;
     int is_streaming;
     int is_cache_backed;
-    int invalidated;
-    pthread_t cache_thread;
+    _Atomic int invalidated;
+    _Atomic int abort_copy;
+    _Atomic int fully_copied;
+    atomic_llong copied;
+    atomic_llong read_end;
     struct fcache_file_handle* stream_prev;
     struct fcache_file_handle* stream_next;
+    struct fcache_file_handle* job_next;
 };
 
 // Serializes eviction vs tmp creation so two fillers can't both see space, then both hit ENOSPC.
@@ -78,6 +85,18 @@ static pthread_mutex_t g_evict_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_streams_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct fcache_file_handle* g_active_streams;
 static uint64_t g_cache_est;
+
+static pthread_mutex_t g_pool_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_pool_cond = PTHREAD_COND_INITIALIZER;
+static struct fcache_file_handle* g_job_head;
+static struct fcache_file_handle* g_job_tail;
+static unsigned g_jobs_pending;
+static unsigned g_pool_threads;
+
+#define FCACHE_DEFAULT_WORKERS 4
+#define FCACHE_MAX_WORKERS 64
+#define FCACHE_DEFAULT_PREFETCH_MAX ((uint64_t)8 * 1024 * 1024)
+#define FCACHE_JOBS_PER_WORKER 4
 
 #define FCACHE_TMP_DIR ".fcache-tmp"
 
@@ -98,6 +117,12 @@ static void usage(const char* prog) {
             "                  uid=N               set mount point owner uid\n"
             "                  gid=N               set mount point owner gid\n"
             "                  umask=NNN           file creation mask, overrides caller umask\n"
+            "                  workers=N           background cache fillers (1-64, default 4);\n"
+            "                                      opens beyond 4 queued jobs per worker\n"
+            "                                      are served from remote uncached\n"
+            "                  prefetch_max=SIZE   stop filling a file larger than SIZE\n"
+            "                                      when it is closed before being read\n"
+            "                                      to the end (default 8M, 0 = never)\n"
             "                  cache_size=SIZE     cap cache usage (e.g. 256M, 1G).\n"
             "                                      default 0 = bounded only by\n"
             "                                      filesystem free space\n"
@@ -184,6 +209,20 @@ static int parse_mount_opts(const char* optstr, struct fcache_mount_opts* opts,
             } else {
                 opts->gid = (gid_t)v;
                 opts->gid_set = 1;
+            }
+        } else if (strncmp(token, "workers=", 8) == 0) {
+            unsigned long v = 0;
+            if (parse_number(token + 8, 10, FCACHE_MAX_WORKERS, &v) != 0 || v == 0) {
+                fprintf(stderr, "fcache: invalid mount option: %s\n", token);
+                free(copy);
+                return -EINVAL;
+            }
+            opts->workers = (unsigned)v;
+        } else if (strncmp(token, "prefetch_max=", 13) == 0) {
+            if (parse_size(token + 13, &opts->prefetch_max) != 0) {
+                fprintf(stderr, "fcache: invalid prefetch_max: %s\n", token + 13);
+                free(copy);
+                return -EINVAL;
             }
         } else if (strcmp(token, "no_default_permissions") == 0) {
             opts->no_default_permissions = 1;
@@ -561,50 +600,7 @@ static int cmp_atime(const void* a, const void* b) {
     return ensure_cache_space_for(cfg, need, except, self);
 }
 
-[[nodiscard]] static void* cache_worker(void* arg) {
-    struct fcache_file_handle* fh = (struct fcache_file_handle*)arg;
-    char buf[128 * 1024];
-    ssize_t bytes_read;
-    off_t offset = 0;
-    int complete = 0;
-
-    while ((bytes_read = pread(fh->remote_fd, buf, sizeof(buf), offset)) > 0) {
-        pthread_mutex_lock(&g_streams_mutex);
-        int aborted = fh->invalidated;
-        pthread_mutex_unlock(&g_streams_mutex);
-        if (aborted) break;
-
-        pthread_mutex_lock(&fh->lock);
-        int cfd = fh->cache_fd;
-        pthread_mutex_unlock(&fh->lock);
-        if (cfd >= 0) {
-            ssize_t w = pwrite(cfd, buf, (size_t)bytes_read, offset);
-            if (w < 0 && errno == ENOSPC) {
-                // Filled mid-copy by a racer: evict, retry once, else stay uncached (reads already
-                // came from remote).
-                uint64_t remain = (fh->file_size > offset) ? (uint64_t)(fh->file_size - offset)
-                                                           : (uint64_t)bytes_read;
-                if (ensure_cache_space(fh->cfg, remain, NULL) == 0) {
-                    w = pwrite(cfd, buf, (size_t)bytes_read, offset);
-                }
-            }
-            if (w < 0 || (size_t)w != (size_t)bytes_read) {
-                break;
-            }
-        }
-        offset += bytes_read;
-    }
-    if (bytes_read == 0) {
-        complete = 1;
-    }
-
-    // Sole finalizer (release never joins): wait for release, then publish.
-    pthread_mutex_lock(&fh->lock);
-    fh->caching_done = 1;
-    fh->complete = complete;
-    while (!fh->release_called) {
-        pthread_cond_wait(&fh->cond, &fh->lock);
-    }
+static void stream_finalize(struct fcache_file_handle* fh) {
     struct fcache_config* cfg = fh->cfg;
     struct stat src_stat = fh->src_stat;
     int cfd = fh->cache_fd;
@@ -612,18 +608,12 @@ static int cmp_atime(const void* a, const void* b) {
     int rfd = fh->remote_fd;
     fh->remote_fd = -1;
     int publish = fh->complete;
-    char tmp[PATH_MAX], dst[PATH_MAX];
-    memcpy(tmp, fh->tmp_path, sizeof(tmp));
-    memcpy(dst, fh->cache_path, sizeof(dst));
-    char* rpath = fh->rel_path;
-    char* cpath = fh->cache_path;
-    pthread_mutex_unlock(&fh->lock);
 
     if (cfd >= 0) {
         if (publish) {
             struct stat rst;
-            if (fstatat(cfg->remote_dirfd, rpath, &rst, 0) != 0 || rst.st_ino != src_stat.st_ino ||
-                !same_file_version(&rst, &src_stat)) {
+            if (fstatat(cfg->remote_dirfd, fh->rel_path, &rst, 0) != 0 ||
+                rst.st_ino != src_stat.st_ino || !same_file_version(&rst, &src_stat)) {
                 publish = 0;
             } else {
                 sync_cache_mtime(cfd, NULL, &rst.st_mtim);
@@ -633,13 +623,13 @@ static int cmp_atime(const void* a, const void* b) {
         if (fh->invalidated) {
             publish = 0;
         }
-        if (publish && rename(tmp, dst) != 0) {
+        if (publish && rename(fh->tmp_path, fh->cache_path) != 0) {
             publish = 0;
         }
         stream_unlink_locked(fh);
         pthread_mutex_unlock(&g_streams_mutex);
         if (!publish) {
-            unlink(tmp);
+            unlink(fh->tmp_path);
         }
         close(cfd);
     } else {
@@ -648,12 +638,122 @@ static int cmp_atime(const void* a, const void* b) {
     if (rfd >= 0) {
         close(rfd);
     }
-    pthread_cond_destroy(&fh->cond);
     pthread_mutex_destroy(&fh->lock);
-    free(rpath);
-    free(cpath);
+    free(fh->rel_path);
+    free(fh->cache_path);
     free(fh);
+}
+
+static void stream_drop_ref(struct fcache_file_handle* fh) {
+    pthread_mutex_lock(&fh->lock);
+    int last = (--fh->refs == 0);
+    pthread_mutex_unlock(&fh->lock);
+    if (last) {
+        stream_finalize(fh);
+    }
+}
+
+static void stream_copy(struct fcache_file_handle* fh, char* buf, size_t bufsize) {
+    ssize_t bytes_read = -1;
+    off_t offset = 0;
+    int cfd = fh->cache_fd;
+
+    while (!fh->abort_copy && !fh->invalidated &&
+           (bytes_read = pread(fh->remote_fd, buf, bufsize, offset)) > 0) {
+        ssize_t w = pwrite(cfd, buf, (size_t)bytes_read, offset);
+        if (w < 0 && errno == ENOSPC) {
+            // Filled mid-copy by a racer: evict, retry once, else stay uncached (reads already
+            // came from remote).
+            uint64_t remain = (fh->file_size > offset) ? (uint64_t)(fh->file_size - offset)
+                                                       : (uint64_t)bytes_read;
+            if (ensure_cache_space(fh->cfg, remain, NULL) == 0) {
+                w = pwrite(cfd, buf, (size_t)bytes_read, offset);
+            }
+        }
+        if (w < 0 || (size_t)w != (size_t)bytes_read) {
+            bytes_read = -1;
+            break;
+        }
+        offset += bytes_read;
+        atomic_store(&fh->copied, (long long)offset);
+    }
+    int complete = (bytes_read == 0 && !fh->abort_copy && !fh->invalidated);
+    if (complete) {
+        fh->fully_copied = 1;
+    }
+
+    pthread_mutex_lock(&fh->lock);
+    fh->copy_done = 1;
+    fh->complete = complete;
+    pthread_mutex_unlock(&fh->lock);
+    stream_drop_ref(fh);
+}
+
+[[nodiscard]] static void* pool_worker(void* arg) {
+    (void)arg;
+    size_t bufsize = 128 * 1024;
+    char* buf = malloc(bufsize);
+    if (!buf) {
+        return NULL;
+    }
+    for (;;) {
+        pthread_mutex_lock(&g_pool_mutex);
+        while (!g_job_head) {
+            pthread_cond_wait(&g_pool_cond, &g_pool_mutex);
+        }
+        struct fcache_file_handle* fh = g_job_head;
+        g_job_head = fh->job_next;
+        if (!g_job_head) g_job_tail = NULL;
+        fh->job_next = NULL;
+        pthread_mutex_unlock(&g_pool_mutex);
+
+        stream_copy(fh, buf, bufsize);
+
+        pthread_mutex_lock(&g_pool_mutex);
+        g_jobs_pending--;
+        pthread_mutex_unlock(&g_pool_mutex);
+    }
     return NULL;
+}
+
+[[nodiscard]] static int pool_try_reserve(void) {
+    pthread_mutex_lock(&g_pool_mutex);
+    int ok = g_pool_threads > 0 && g_jobs_pending < g_pool_threads * FCACHE_JOBS_PER_WORKER;
+    if (ok) g_jobs_pending++;
+    pthread_mutex_unlock(&g_pool_mutex);
+    return ok;
+}
+
+static void pool_cancel_reservation(void) {
+    pthread_mutex_lock(&g_pool_mutex);
+    g_jobs_pending--;
+    pthread_mutex_unlock(&g_pool_mutex);
+}
+
+static void pool_submit(struct fcache_file_handle* fh) {
+    pthread_mutex_lock(&g_pool_mutex);
+    fh->job_next = NULL;
+    if (g_job_tail) {
+        g_job_tail->job_next = fh;
+    } else {
+        g_job_head = fh;
+    }
+    g_job_tail = fh;
+    pthread_cond_signal(&g_pool_cond);
+    pthread_mutex_unlock(&g_pool_mutex);
+}
+
+static void pool_start(unsigned workers) {
+    for (unsigned i = 0; i < workers; i++) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, pool_worker, NULL) != 0) {
+            break;
+        }
+        pthread_detach(t);
+        pthread_mutex_lock(&g_pool_mutex);
+        g_pool_threads++;
+        pthread_mutex_unlock(&g_pool_mutex);
+    }
 }
 
 static int remove_tree_entry(const char* path, const struct stat* st, int type,
@@ -753,13 +853,18 @@ static void drop_cache_entry(const char* cpath) {
     if (need > cache_capacity(cfg)) {
         return -ENOSPC;
     }
+    if (!pool_try_reserve()) {
+        return -EBUSY;
+    }
     if (stream_register_if_unique(fh) != 0) {
+        pool_cancel_reservation();
         return -EEXIST;
     }
     int space = (cfg->max_cache_bytes > 0) ? reserve_cache_space(cfg, need, NULL, fh)
                                            : ensure_cache_space_for(cfg, need, NULL, fh);
     if (space != 0) {
         stream_unregister(fh);
+        pool_cancel_reservation();
         return -ENOSPC;
     }
 
@@ -768,51 +873,38 @@ static void drop_cache_entry(const char* cpath) {
     create_cache_parent_dirs(cfg, fh->cache_path);
 
     mode_t tmp_mode = (src_mode & 0777) != 0 ? (src_mode & 0777) : 0644;
-    int fd = open(fh->tmp_path, O_WRONLY | O_CREAT | O_TRUNC, tmp_mode);
+    int fd = open(fh->tmp_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, tmp_mode);
     if (fd < 0 && errno == ENOSPC) {
         pthread_mutex_unlock(&g_evict_mutex);
         if (ensure_cache_space_for(cfg, need, NULL, fh) != 0) {
             stream_unregister(fh);
+            pool_cancel_reservation();
             return -ENOSPC;
         }
         pthread_mutex_lock(&g_evict_mutex);
-        fd = open(fh->tmp_path, O_WRONLY | O_CREAT | O_TRUNC, tmp_mode);
+        fd = open(fh->tmp_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, tmp_mode);
     }
     pthread_mutex_unlock(&g_evict_mutex);
     if (fd < 0) {
         int e = errno;
         stream_unregister(fh);
+        pool_cancel_reservation();
         return -e;
     }
 
     pthread_mutex_lock(&fh->lock);
     fh->cache_fd = fd;
-    fh->caching_done = 0;
-    fh->is_streaming = 1;
+    fh->copy_done = 0;
+    fh->complete = 0;
     fh->release_called = 0;
+    fh->refs = 2;
+    fh->is_streaming = 1;
     pthread_mutex_unlock(&fh->lock);
-
-    pthread_attr_t attr;
-    int attr_ok = (pthread_attr_init(&attr) == 0);
-    if (attr_ok) {
-        (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    }
-    int rc = pthread_create(&fh->cache_thread, attr_ok ? &attr : NULL, cache_worker, fh);
-    if (attr_ok) {
-        pthread_attr_destroy(&attr);
-    }
-    if (rc != 0) {
-        stream_unregister(fh);
-        close(fd);
-        pthread_mutex_lock(&fh->lock);
-        fh->cache_fd = -1;
-        pthread_mutex_unlock(&fh->lock);
-        unlink(fh->tmp_path);
-        return -rc;
-    }
-    if (!attr_ok) {
-        pthread_detach(fh->cache_thread);
-    }
+    atomic_store(&fh->copied, 0);
+    atomic_store(&fh->read_end, 0);
+    fh->abort_copy = 0;
+    fh->fully_copied = 0;
+    pool_submit(fh);
     return 0;
 }
 
@@ -827,7 +919,7 @@ static void drop_cache_entry(const char* cpath) {
     fh->remote_fd = -1;
     fh->mirror_fd = -1;
     fh->open_flags = flags & ~O_APPEND;
-    fh->caching_done = 1;
+    fh->copy_done = 1;
     fh->is_streaming = 0;
     fh->is_cache_backed = is_cache_backed;
     fh->rel_path = strdup(rel);
@@ -988,12 +1080,10 @@ static void free_handle(struct fcache_file_handle* fh) {
                     fh->cache_path = strdup(cpath);
                     if (fh->rel_path && fh->cache_path) {
                         pthread_mutex_init(&fh->lock, NULL);
-                        pthread_cond_init(&fh->cond, NULL);
                         if (start_background_cache(cfg, fh, st.st_mode) == 0) {
                             fi->fh = (uintptr_t)fh;
                             return 0;
                         }
-                        pthread_cond_destroy(&fh->cond);
                         pthread_mutex_destroy(&fh->lock);
                     }
                     free(fh->rel_path);
@@ -1068,10 +1158,20 @@ static void free_handle(struct fcache_file_handle* fh) {
     if (!fh) return -EBADF;
 
     if (fh->is_streaming) {
-        // Reads go to remote_fd, which the worker never closes mid-stream.
         if (fh->remote_fd < 0) return -EBADF;
-        ssize_t res = pread(fh->remote_fd, buf, size, offset);
+        ssize_t res = -1;
+        if (offset >= 0 && !fh->invalidated &&
+            (fh->fully_copied || (uint64_t)offset + size <= (uint64_t)atomic_load(&fh->copied))) {
+            res = pread(fh->cache_fd, buf, size, offset);
+        }
+        if (res < 0) {
+            res = pread(fh->remote_fd, buf, size, offset);
+        }
         if (res < 0) return -errno;
+        long long end = (long long)offset + res;
+        long long prev = atomic_load(&fh->read_end);
+        while (end > prev && !atomic_compare_exchange_weak(&fh->read_end, &prev, end)) {
+        }
         return (int)res;
     }
 
@@ -1420,11 +1520,15 @@ static void free_handle(struct fcache_file_handle* fh) {
     if (!fh) return 0;
 
     if (fh->is_streaming) {
-        // Hand off to the detached worker (never join: teardown would stall on slow remotes).
+        uint64_t limit = fh->cfg->mount_opts.prefetch_max;
         pthread_mutex_lock(&fh->lock);
         fh->release_called = 1;
-        pthread_cond_signal(&fh->cond);
+        if (!fh->copy_done && limit > 0 && (uint64_t)fh->file_size > limit &&
+            atomic_load(&fh->read_end) < (long long)fh->file_size) {
+            fh->abort_copy = 1;
+        }
         pthread_mutex_unlock(&fh->lock);
+        stream_drop_ref(fh);
     } else {
         if (fh->cache_fd >= 0) close(fh->cache_fd);
         if (fh->mirror_fd >= 0) close(fh->mirror_fd);
@@ -1713,6 +1817,8 @@ int main(int argc, char* argv[]) {
     int debug = 0;
     g_start_time = time(NULL);
     memset(&g_mount_opts, 0, sizeof(g_mount_opts));
+    g_mount_opts.workers = FCACHE_DEFAULT_WORKERS;
+    g_mount_opts.prefetch_max = FCACHE_DEFAULT_PREFETCH_MAX;
     g_max_cache_bytes = 0;
 
     while ((opt = getopt_long(argc, argv, "fdo:h", long_opts, NULL)) != -1) {
@@ -1916,6 +2022,7 @@ int main(int argc, char* argv[]) {
     // Detached: -std=c23 hides pthread_cancel on Bionic, and joining a sigwait-blocked thread needs
     // it.
     pthread_detach(g_sigthread);
+    pool_start(cfg.mount_opts.workers);
 
     {
         char msg[PATH_MAX + 64];
